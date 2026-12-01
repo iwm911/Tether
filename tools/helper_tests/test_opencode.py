@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -64,6 +65,7 @@ class FakeOpencode(object):
         self.forms = []
         self.commands = [{"name": "review", "description": "review changes"}]
         self.calls = []
+        self.delay = 0.0
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -79,6 +81,8 @@ class FakeOpencode(object):
                 self.wfile.write(raw)
 
             def handle_any(self, method):
+                if fake.delay:
+                    time.sleep(fake.delay)
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode()) if n else None
                 path, _, query = self.path.partition("?")
@@ -220,6 +224,16 @@ class OpencodeTest(unittest.TestCase):
         self.assertIn("Always allows echo *", p["summary"])
         self.assertEqual(p["summary"].count("echo *"), 1)
 
+    def test_permission_summary_is_the_whole_call(self):
+        # The home row and the notification show the summary next to Allow: it must be what Allow approves.
+        split = dict(PERMISSION, resources=["echo a", "echo b"], save=["echo *"],
+                     source={"type": "tool", "messageID": "msg_run", "id": "call-ab"})
+        self.fake.messages = [{"id": "msg_run", "time": {"created": 1}, "type": "assistant", "content": [
+            {"type": "tool", "id": "call-ab", "name": "shell",
+             "state": {"status": "running", "input": {"command": "echo a && echo b"}}}]}]
+        p = self.h.oc_permission_pending(split, CWD, SID)
+        self.assertEqual(p["summary"], "echo a && echo b · Always allows echo *")
+
     def test_permission_card_without_its_message_joins_the_parts(self):
         split = dict(PERMISSION, resources=["echo a", "echo b"], source={"type": "tool", "messageID": "gone", "id": "x"})
         p = self.h.oc_permission_pending(split, CWD, SID)
@@ -259,6 +273,14 @@ class OpencodeTest(unittest.TestCase):
         with open(os.path.join(self.home, ".local", "state", "opencode", "service.json"), "w") as f:
             json.dump({"url": "http://example.com:80", "password": "secret"}, f)
         self.assertIsNone(self.h.oc_endpoint(refresh=True))
+
+    def test_a_slow_service_never_stalls_the_listing(self):
+        self.fake.delay = 6.0  # past OC_POLL_TIMEOUT (3 s)
+        t = time.time()
+        self.assertEqual(self.h.oc_sessions(), [])
+        self.assertLess(time.time() - t, 2 * self.h.OC_POLL_TIMEOUT + 1.5)  # one call, plus one retry
+        with self.assertRaises(self.h.OcUnavailable):
+            self.h.oc_sessions(strict=True)  # watch keeps its last list instead of dropping every session
 
     def test_merge_orders_by_update_time(self):
         a = {"sessionId": "a", "updatedAt": 5}
@@ -325,6 +347,27 @@ class OpencodeTest(unittest.TestCase):
         ids = [s["sessionId"] for s in out[0]["sessions"]]
         self.assertIn(SID, ids)
         self.assertNotIn(CHILD["id"], ids)
+
+    def test_long_tool_output_is_capped(self):
+        big = dict(TOOL_MSG, content=[dict(TOOL_MSG["content"][1], state=dict(
+            TOOL_MSG["content"][1]["state"], content=[{"type": "text", "text": "x" * 200000}]))])
+        lines = self.h.oc_capped_lines(big, SID, CWD)
+        out = lines[1]["message"]["content"][0]["content"]
+        self.assertLess(len(out), 200000)
+        self.assertIn("more characters", out)
+
+    def test_watch_without_claude_code_shows_opencode(self):
+        # A machine with only opencode: no daemon to ask, no ~/.claude. The first watch snapshot still lists it.
+        self.h.daemon_records = lambda: None
+        self.h.daemon_list = lambda: []
+        self.h.find_daemon_socket = lambda: None
+
+        class Gone(object):
+            def wait(self, _s):
+                return True
+        self.h.ReaderGone = Gone
+        out = self.run_main(["watch"])
+        self.assertIn(SID, [s["sessionId"] for s in out[0]["snapshot"]])
 
     def test_interrupted_turn(self):
         self.assertEqual(self.h.oc_lines(IDLE, SID, CWD)[0]["message"]["content"], "[Request interrupted by user]")

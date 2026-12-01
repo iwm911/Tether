@@ -3860,13 +3860,17 @@ def cmd_watch_v2(opts):
     last_records = 0.0
     records_ok = 0.0
     claude_sessions = []
-    oc_list, oc_json, last_oc = [], None, 0.0
+    oc_list, oc_json, last_oc, oc_ok = [], None, 0.0, 0.0
     while True:
         t = time.time()
         oc_changed = False
         if t - last_oc >= 2:
             last_oc = t
-            fresh_oc = oc_sessions(want_cwd, limit)
+            try:
+                fresh_oc = oc_sessions(want_cwd, limit, strict=True)
+                oc_ok = t
+            except Exception:  # noqa -- a blip: keep showing the last list for a while, not "all removed"
+                fresh_oc = oc_list if t - oc_ok <= WATCH_RECORDS_STALE else []
             j = json.dumps(fresh_oc, sort_keys=True)
             if j != oc_json:
                 oc_list, oc_json, oc_changed = fresh_oc, j, True
@@ -6675,8 +6679,12 @@ def oc_permission_pending(p, cwd, sid=None):
     else:
         inp = {"resources": res}
         inp.update({k: v for k, v in meta.items() if isinstance(v, (str, int, float, bool))})
-    summary = p.get("message") if isinstance(p.get("message"), str) and p.get("message") else \
-        ("%s: %s" % (action, ", ".join(res)) if res else action)
+    if isinstance(p.get("message"), str) and p.get("message"):
+        summary = p["message"]
+    elif call is not None or tool in ("Bash", "Read", "Write", "Edit", "MultiEdit"):
+        summary = permission_summary(tool, inp, cwd)  # the whole call, as the card and notification show it
+    else:
+        summary = "%s: %s" % (action, ", ".join(res)) if res else action
     save = []
     for pat in p.get("save") or []:
         if isinstance(pat, str) and pat not in save:
@@ -6771,8 +6779,9 @@ def oc_active():
     return a if isinstance(a, dict) else {}
 
 
-def oc_sessions(want_cwd=None, limit=SESSIONS_LIMIT, before=None):
-    """opencode's top-level, unarchived sessions as Session objects, newest first ([] when opencode is absent)."""
+def oc_sessions(want_cwd=None, limit=SESSIONS_LIMIT, before=None, strict=False):
+    """opencode's top-level, unarchived sessions as Session objects, newest first ([] when opencode is absent).
+    strict: a service that is there but failed to answer raises OcUnavailable instead (watch keeps its last list)."""
     try:
         if oc_endpoint() is None:
             return []
@@ -6780,7 +6789,9 @@ def oc_sessions(want_cwd=None, limit=SESSIONS_LIMIT, before=None):
         with oc_open("GET", "/api/session", params, timeout=OC_POLL_TIMEOUT) as r:
             o = json.loads(r.read().decode("utf-8", "replace") or "{}")
         infos = o.get("data") if isinstance(o, dict) else None
-    except Exception:  # noqa -- a timeout or reset mid-read is an OSError: opencode trouble lists nothing
+    except Exception as e:  # noqa -- a timeout or reset mid-read is an OSError: opencode trouble lists nothing
+        if strict and oc_endpoint() is not None:
+            raise OcUnavailable("opencode did not answer (%s)." % e)
         return []
     if not isinstance(infos, list):
         return []
@@ -6940,6 +6951,11 @@ def oc_lines(msg, sid, cwd):
     return out
 
 
+def oc_capped_lines(msg, sid, cwd):
+    """oc_lines with long strings (tool output, file contents) cut, as Claude Code's transcript lines are."""
+    return [cap_strings(l) for l in oc_lines(msg, sid, cwd)]
+
+
 def oc_messages(sid, newest=None):
     """The session's messages, oldest first (newest: only the newest N)."""
     if newest:
@@ -7045,7 +7061,7 @@ class OcFollower(object):
         for m in msgs:
             if not isinstance(m, dict):
                 continue
-            for line in oc_lines(m, self.sid, self.cwd):
+            for line in oc_capped_lines(m, self.sid, self.cwd):
                 u = line.get("uuid")
                 if u in self.seen:
                     continue
@@ -7415,7 +7431,7 @@ def oc_command(cmd, sid, opts):
         emit({"ok": True})
     elif cmd == "transcript":
         for m in oc_messages(sid):
-            for line in oc_lines(m, sid, ""):
+            for line in oc_capped_lines(m, sid, ""):
                 emit(line)
     elif cmd == "key":
         oc_unsupported("Typing keys")

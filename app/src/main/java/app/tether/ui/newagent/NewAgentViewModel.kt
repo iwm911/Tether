@@ -208,12 +208,18 @@ class NewAgentViewModel(
             else -> NewAgentPrefs.folder(ctx, id) ?: conn?.defaultCwd
         }
         form.update {
+            // opencode only where it runs; its model ids mean nothing to another machine's opencode or Claude Code.
+            val keepOpencode = it.backend == Backends.OPENCODE && it.connectionId == id
             it.copy(
                 connectionId = id,
                 cwd = explicit,
                 cwdSuggested = false,
                 projects = Loadable.Loading,
                 error = null,
+                backend = if (keepOpencode) it.backend else null,
+                model = if (it.backend == Backends.OPENCODE && !keepOpencode) {
+                    NewAgentPrefs.model(ctx, container.settings.settings.value.defaultModel)
+                } else it.model,
             )
         }
         loadProjects(id)
