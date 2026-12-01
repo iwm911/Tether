@@ -211,7 +211,7 @@ fun NewAgentScreen(
                     .padding(horizontal = Space.gutter),
                 verticalArrangement = Arrangement.spacedBy(Space.md),
             ) {
-                PromptHero {
+                PromptHero(agent = if (state.opencode) "opencode" else "Claude") {
                     PromptStep(
                         vm = vm,
                         state = state,
@@ -412,10 +412,10 @@ private fun StepCard(number: Int, title: String, summary: String?, content: @Com
 
 /** The hero: a serif question and the big prompt card, like Claude's home composer. */
 @Composable
-private fun PromptHero(content: @Composable () -> Unit) {
+private fun PromptHero(agent: String = "Claude", content: @Composable () -> Unit) {
     Column(Modifier.fillMaxWidth()) {
         Text(
-            "What should Claude work on?",
+            "What should $agent work on?",
             style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Normal),
             color = MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.padding(start = 4.dp, top = Space.sm, bottom = Space.lg),

@@ -211,7 +211,7 @@ private fun NeedsYouBody(session: Session, decided: Boolean?, onOpen: () -> Unit
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.QuestionAnswer, null, tint = TetherTheme.colors.clay, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Claude has a question", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (session.isOpencode) "opencode has a question" else "Claude has a question", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             val q = runCatching { AskQuestions.parse(pending.inputJson).questions.firstOrNull()?.question }.getOrNull() ?: pending.summary
             if (q.isNotBlank()) {

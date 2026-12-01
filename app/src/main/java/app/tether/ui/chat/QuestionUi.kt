@@ -53,6 +53,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -170,6 +171,9 @@ internal fun QuestionBody(
     }
 }
 
+/** Who asks in the question panel: "Claude", or "opencode" in an opencode session. */
+internal val LocalAgentName = staticCompositionLocalOf { "Claude" }
+
 @Composable
 private fun Header(step: Int?, total: Int?, collapsed: Boolean = false, onToggle: (() -> Unit)? = null) {
     val rot by animateFloatAsState(if (collapsed) 180f else 0f, label = "questionFold")
@@ -180,7 +184,7 @@ private fun Header(step: Int?, total: Int?, collapsed: Boolean = false, onToggle
     ) {
         Icon(Icons.Rounded.QuestionAnswer, contentDescription = null, tint = TetherTheme.colors.clay, modifier = Modifier.size(18.dp))
         Spacer(Modifier.width(8.dp))
-        Text("Claude has a question", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+        Text("${LocalAgentName.current} has a question", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
         if (step != null && total != null && total > 1) {
             Text("$step of $total", style = MaterialTheme.typography.labelMedium, color = TetherTheme.colors.faint)
         }

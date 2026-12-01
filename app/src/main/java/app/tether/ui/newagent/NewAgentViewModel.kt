@@ -343,7 +343,7 @@ class NewAgentViewModel(
         s.connectionId == null -> "Choose a machine"
         s.cwd == null -> if (s.resolvingCwd) "Finding a folder…" else "Choose a folder"
         s.processingImages > 0 -> "Preparing images…"
-        prompt.text.isBlank() -> "Tell Claude what to do"
+        prompt.text.isBlank() -> if (s.opencode) "Tell opencode what to do" else "Tell Claude what to do"
         else -> null
     }
 
