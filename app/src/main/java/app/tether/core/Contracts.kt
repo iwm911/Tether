@@ -113,6 +113,12 @@ interface SshManager {
     /** Streams a remote file into [dest] via SFTP, reporting (bytesSoFar, total). `~/` paths are home-relative. */
     suspend fun download(connectionId: String, remotePath: String, dest: java.io.File, onProgress: (Long, Long) -> Unit = { _, _ -> })
 
+    /**
+     * Which of [remotePaths] name an existing file, looked up in one SFTP session. `~/` paths are
+     * home-relative. Throws when the machine can't be reached.
+     */
+    suspend fun existing(connectionId: String, remotePaths: Collection<String>): Set<String>
+
     /** Full connection test for a (possibly unsaved) connection, reporting checklist progress. */
     suspend fun test(connection: Connection, password: String?, onProgress: (TestProgress) -> Unit): Result<ProbeResult>
 

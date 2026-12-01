@@ -263,6 +263,7 @@ class HelperSessionRemoteTest {
             uploads.add(remotePath to mode)
         }
         override suspend fun download(connectionId: String, remotePath: String, dest: java.io.File, onProgress: (Long, Long) -> Unit) {}
+        override suspend fun existing(connectionId: String, remotePaths: Collection<String>): Set<String> = emptySet()
         override suspend fun test(connection: Connection, password: String?, onProgress: (TestProgress) -> Unit) =
             Result.failure<ProbeResult>(UnsupportedOperationException())
         override suspend fun installPublicKey(connection: Connection, password: String?, publicKey: String) =

@@ -40,6 +40,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -69,16 +71,64 @@ import app.tether.ui.theme.Mono
 import app.tether.ui.theme.TetherTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
  * Files on the session's machine the chat can show: [open] takes a path as Claude wrote it (relative to
  * [base], the session's folder) and opens it full screen; [files] reads it over SFTP.
+ *
+ * A file name is a link only once its file is found ([linkable]): the text on screen says which names it
+ * shows ([want]), and [keepChecking] looks them up, again every few seconds for the ones still missing,
+ * so a file Claude names before writing it becomes a link once it's there. Used on the main thread.
  */
 @Stable
 class ChatFiles(val files: RemoteFiles, val base: String?, val open: (String) -> Unit) {
     fun resolve(path: String): String? = FilePreview.resolve(path, base)
+
+    private val checks = FileChecks()
+    private val found = mutableStateMapOf<String, Boolean>()
+    private val wanted = HashMap<String, Int>()
+    private val wake = Channel<Unit>(Channel.CONFLATED)
+
+    /** True once the file [raw] names is found on the machine; a read the caller recomposes on. */
+    fun linkable(raw: String): Boolean = resolve(raw)?.let { found[it] } == true
+
+    /** Text on screen names [raws] (as [FilePreview.linkTargets] gives them); undo with [unwant]. */
+    fun want(raws: Collection<String>) {
+        for (p in raws.mapNotNull(::resolve)) wanted[p] = (wanted[p] ?: 0) + 1
+        wake.trySend(Unit)
+    }
+
+    fun unwant(raws: Collection<String>) {
+        for (p in raws.mapNotNull(::resolve)) {
+            val n = (wanted[p] ?: 0) - 1
+            if (n > 0) wanted[p] = n else wanted.remove(p)
+        }
+    }
+
+    /** Looks up the names on screen, in one batch, until cancelled. */
+    suspend fun keepChecking() {
+        while (true) {
+            val due = checks.due(wanted.keys.toList(), now())
+            if (due.isNotEmpty()) {
+                try {
+                    val present = files.existing(due)
+                    checks.record(due, present, now())
+                    for (p in present) found[p] = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    checks.failed(due, now())
+                }
+            }
+            withTimeoutOrNull(1_000) { wake.receive() }
+        }
+    }
+
+    private fun now(): Long = System.nanoTime() / 1_000_000
 }
 
 /** Present inside a session's chat (null elsewhere: paths stay plain text, `![](path)` stays a link). */
@@ -108,6 +158,7 @@ fun FileLinkHost(files: RemoteFiles?, base: String?, content: @Composable () -> 
             }
         }
     }
+    LaunchedEffect(chat) { chat.keepChecking() }
     CompositionLocalProvider(LocalUriHandler provides handler, LocalChatFiles provides chat) { content() }
     viewing?.let { path -> FileViewerDialog(path, files, onDismiss = { viewing = null }) }
 }

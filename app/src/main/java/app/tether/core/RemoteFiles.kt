@@ -9,6 +9,9 @@ interface RemoteFiles {
      * [fresh]. Throws [FileTooBig] past [maxBytes], an IOException when the file can't be read.
      */
     suspend fun fetch(path: String, maxBytes: Long, fresh: Boolean = false): File
+
+    /** Which of [paths] (absolute, or `~/`) are files on the machine. Throws when it can't be reached. */
+    suspend fun existing(paths: Collection<String>): Set<String>
 }
 
 class FileTooBig(val size: Long, val max: Long) :
