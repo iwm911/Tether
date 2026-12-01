@@ -66,6 +66,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import app.tether.core.RemoteFiles
 import app.tether.ui.theme.Mono
 import app.tether.ui.theme.TetherTheme
@@ -158,7 +161,9 @@ fun FileLinkHost(files: RemoteFiles?, base: String?, content: @Composable () -> 
             }
         }
     }
-    LaunchedEffect(chat) { chat.keepChecking() }
+    // Only while the app is on screen: in the background nobody sees the links.
+    val lifecycle = LocalLifecycleOwner.current
+    LaunchedEffect(chat, lifecycle) { lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) { chat.keepChecking() } }
     CompositionLocalProvider(LocalUriHandler provides handler, LocalChatFiles provides chat) { content() }
     viewing?.let { path -> FileViewerDialog(path, files, onDismiss = { viewing = null }) }
 }
