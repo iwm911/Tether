@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import threading
@@ -366,7 +367,11 @@ class OpencodeTest(unittest.TestCase):
             def wait(self, _s):
                 return True
         self.h.ReaderGone = Gone
-        out = self.run_main(["watch"])
+        saved = signal.getsignal(signal.SIGPIPE)  # watch makes SIGPIPE fatal: not for the rest of the suite
+        try:
+            out = self.run_main(["watch"])
+        finally:
+            signal.signal(signal.SIGPIPE, saved)
         self.assertIn(SID, [s["sessionId"] for s in out[0]["snapshot"]])
 
     def test_interrupted_turn(self):
