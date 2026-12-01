@@ -49,6 +49,7 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.OpenFailException
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.sftp.FileMode
+import net.schmizz.sshj.sftp.Response
 import net.schmizz.sshj.sftp.SFTPException
 import net.schmizz.sshj.transport.DisconnectListener
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
@@ -895,6 +896,9 @@ internal fun existingFiles(home: String, remotePaths: Collection<String>, isFile
         try {
             isFile(path) == true
         } catch (e: SFTPException) {
+            // sshj also reports a dropped link or a timeout as SFTPException (UNKNOWN, with a cause): rethrow
+            // those, so the batch counts as unanswered rather than as files not found.
+            if (e.cause != null || e.statusCode == Response.StatusCode.UNKNOWN) throw e
             false
         }
     }

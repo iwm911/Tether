@@ -30,4 +30,10 @@ class ExistingFilesTest {
     fun aLostLinkStillFails() {
         existingFiles("/home/me", listOf("/home/me/README.md")) { throw IOException("connection reset") }
     }
+
+    @Test(expected = SFTPException::class)
+    fun aLinkLostMidRequestStillFails() {
+        // How sshj delivers a dead transport to a pending request.
+        existingFiles("/home/me", listOf("/home/me/README.md")) { throw SFTPException(IOException("connection reset")) }
+    }
 }
