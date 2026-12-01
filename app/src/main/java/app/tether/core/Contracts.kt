@@ -206,6 +206,9 @@ interface SessionRemote {
     suspend fun listCommands(connectionId: String, cwd: String): List<SlashCommand> = emptyList()
     /** Claude Code's `/model` choices on the machine, for its account (empty when unknown). */
     suspend fun listModels(connectionId: String): List<ModelOption> = emptyList()
+    /** Models / commands of another agent on the machine ([Backends.OPENCODE]); empty when unknown. */
+    suspend fun listBackendModels(connectionId: String, backend: String): List<ModelOption> = emptyList()
+    suspend fun listBackendCommands(connectionId: String, cwd: String, backend: String): List<SlashCommand> = emptyList()
 }
 
 /**
@@ -271,4 +274,10 @@ interface SessionHub {
 
     /** Claude Code's `/model` choices on a machine (cached; empty when unavailable: show [FallbackModels]). */
     suspend fun models(connectionId: String): List<ModelOption> = emptyList()
+
+    /** [models] / [slashCommands] of the agent [backend] (null = Claude Code). */
+    suspend fun models(connectionId: String, backend: String?): List<ModelOption> =
+        if (backend == null || backend == Backends.CLAUDE) models(connectionId) else emptyList()
+    suspend fun slashCommands(connectionId: String, cwd: String, backend: String?): List<SlashCommand> =
+        if (backend == null || backend == Backends.CLAUDE) slashCommands(connectionId, cwd) else emptyList()
 }

@@ -1,6 +1,7 @@
 package app.tether.remote
 
 import app.tether.core.AskAnswer
+import app.tether.core.Backends
 import app.tether.core.DaemonStatus
 import app.tether.core.FollowEvent
 import app.tether.core.NewSessionRequest
@@ -133,6 +134,7 @@ object SessionProtocol {
         if (r.images.isNotEmpty()) put("images", stringArray(r.images))
         if (r.trust) put("trust", true)
         if (r.showFiles) put("showFiles", true)
+        r.backend?.takeIf { it != Backends.CLAUDE }?.let { put("backend", it) }
     }.toString()
 
     fun sendBody(text: String, images: List<String>): String = buildJsonObject {

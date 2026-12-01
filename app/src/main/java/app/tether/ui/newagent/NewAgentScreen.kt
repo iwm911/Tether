@@ -110,6 +110,7 @@ import app.tether.LocalAppContainer
 import app.tether.core.Connection
 import app.tether.core.FallbackModels
 import app.tether.core.LinkState
+import app.tether.core.Backends
 import app.tether.core.ModelOption
 import app.tether.core.PermissionMode
 import app.tether.core.ProjectSummary
@@ -245,6 +246,10 @@ fun NewAgentScreen(
                                 }
                             }
                         }
+                        if (state.offersOpencode) {
+                            Spacer(Modifier.height(Space.lg))
+                            AgentStep(opencode = state.opencode, onSelect = { haptics.tick(); vm.selectBackend(it) })
+                        }
                         if (state.connectionId != null) {
                             Spacer(Modifier.height(Space.lg))
                             FolderStep(
@@ -258,12 +263,13 @@ fun NewAgentScreen(
                 }
 
                 StepCard(3, "Model", summary = null) {
-                    ModelStep(selected = state.model, models = machineModels, onSelect = { vm.selectModel(it) })
+                    ModelStep(selected = state.model, models = machineModels, opencode = state.opencode, onSelect = { vm.selectModel(it) })
                 }
 
                 StepCard(4, "Permissions", summary = null) {
                     ModeStep(
                         selected = state.mode,
+                        modes = if (state.opencode) OpencodeModes else PermissionMode.entries,
                         onSelect = { m ->
                             if (m == PermissionMode.BYPASS && state.mode != PermissionMode.BYPASS) confirmBypass = true
                             else { haptics.tick(); vm.selectMode(m) }
@@ -608,9 +614,32 @@ internal fun newAgentModelChoices(machine: List<ModelOption>, selected: String):
     return aliases + (known ?: ModelOption(selected, prettyModel(selected), "Your last choice"))
 }
 
+/** The model chips of a new opencode session: its default, then every model its service offers. */
+internal fun opencodeModelChoices(machine: List<ModelOption>, selected: String): List<ModelOption> {
+    val all = listOf(ModelOption("default", "Default", "opencode's configured model")) + machine
+    return if (all.any { it.value == selected }) all else all + ModelOption(selected, selected, "")
+}
+
+// ───────────────────────────── Agent ─────────────────────────────
+
+/** Claude Code or opencode, on a machine that runs opencode's service. */
 @Composable
-private fun ModelStep(selected: String, models: List<ModelOption>, onSelect: (String) -> Unit) {
-    val options: List<ModelOption> = remember(selected, models) { newAgentModelChoices(models, selected) }
+private fun AgentStep(opencode: Boolean, onSelect: (String?) -> Unit) {
+    Column {
+        Text("Agent", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(Space.sm))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.sm), verticalArrangement = Arrangement.spacedBy(Space.sm)) {
+            TagChip(Backends.label(Backends.CLAUDE), selected = !opencode, onClick = { onSelect(null) })
+            TagChip(Backends.label(Backends.OPENCODE), selected = opencode, onClick = { onSelect(Backends.OPENCODE) })
+        }
+    }
+}
+
+@Composable
+private fun ModelStep(selected: String, models: List<ModelOption>, opencode: Boolean, onSelect: (String) -> Unit) {
+    val options: List<ModelOption> = remember(selected, models, opencode) {
+        if (opencode) opencodeModelChoices(models, selected) else newAgentModelChoices(models, selected)
+    }
     Column {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.sm), verticalArrangement = Arrangement.spacedBy(Space.sm)) {
             options.forEach { m ->
@@ -627,9 +656,9 @@ private fun ModelStep(selected: String, models: List<ModelOption>, onSelect: (St
 // ───────────────────────────── Permission mode ─────────────────────────────
 
 @Composable
-private fun ModeStep(selected: PermissionMode, onSelect: (PermissionMode) -> Unit) {
+private fun ModeStep(selected: PermissionMode, modes: List<PermissionMode>, onSelect: (PermissionMode) -> Unit) {
     Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        PermissionMode.entries.forEach { m ->
+        modes.forEach { m ->
             val isSel = m == selected
             val danger = m == PermissionMode.BYPASS
             val accent = if (danger) TetherTheme.colors.warning else TetherTheme.colors.clay

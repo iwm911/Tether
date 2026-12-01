@@ -142,7 +142,7 @@ fun SessionChatScreen(
             agentId = agentId,
             settings = container.settings.settings,
             machine = container.connections.connections.map { list -> list.firstOrNull { it.id == ref.connectionId } },
-            loadCommands = { conn, cwd -> container.sessions.slashCommands(conn, cwd) },
+            loadCommands = { conn, cwd -> container.sessions.slashCommands(conn, cwd, container.sessions.session(ref)?.backend) },
             bindDraft = { composer, scope ->
                 if (agentId == null) {
                     Drafts.init(container.app)
@@ -336,7 +336,8 @@ fun SessionChatScreen(
                     if (raw) {
                         RawItemsList(state.items, contentPadding = listPadding)
                     } else {
-                        val onEdit: ((ChatItem.User) -> Unit)? = if (!state.readOnly && !state.heldByTerminal) vm::startEdit else null
+                        val onEdit: ((ChatItem.User) -> Unit)? =
+                            if (!state.readOnly && !state.heldByTerminal && !state.opencode) vm::startEdit else null
                         CompositionLocalProvider(
                             LocalChatCwd provides conv.cwd, LocalSubagentLinks provides subagentLinks,
                             LocalWorkflowAgents provides workflowAgents, LocalEditMessage provides onEdit,
@@ -421,6 +422,8 @@ fun SessionChatScreen(
                         placeholder = when {
                             editing != null -> "Edit your message…"
                             state.items.isEmpty() && !conv.loadingHistory -> "How can I help you today?"
+                            state.opencode && state.working -> "Add a message — opencode reads it next…"
+                            state.opencode -> "Reply to opencode…"
                             state.working -> "Add a message — Claude reads it next…"
                             else -> "Reply to Claude…"
                         },
@@ -429,12 +432,13 @@ fun SessionChatScreen(
                         working = state.working,
                         onStop = vm::interrupt,
                         permissionMode = state.permissionMode,
-                        onCycleMode = vm::cycleMode,
+                        // Mode and model switches type into Claude Code's terminal: an opencode session has neither.
+                        onCycleMode = if (state.opencode) null else vm::cycleMode,
                         modeEnabled = !state.retired,
-                        onSelectMode = vm::setMode,
+                        onSelectMode = if (state.opencode) null else vm::setMode,
                         model = state.model,
                         models = conv.models.ifEmpty { machineModels },
-                        onSelectModel = vm::setModel,
+                        onSelectModel = if (state.opencode) null else vm::setModel,
                         commands = (conv.commands + slash).distinctBy { it.name.removePrefix("/") },
                         hint = sessionComposerHint(state),
                         onError = { msg -> scope.launch { snackbar.showSnackbar(msg) } },

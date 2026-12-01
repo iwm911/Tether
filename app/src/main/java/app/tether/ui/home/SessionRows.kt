@@ -92,6 +92,12 @@ fun InTerminalMark(modifier: Modifier = Modifier) {
     MiniBadge("in terminal", TetherTheme.colors.info, modifier, icon = Icons.Rounded.Terminal)
 }
 
+/** The small "opencode" mark: the session runs in opencode, not Claude Code. */
+@Composable
+fun OpencodeMark(modifier: Modifier = Modifier) {
+    MiniBadge("opencode", TetherTheme.colors.faint, modifier, mono = true)
+}
+
 /**
  * One row of the session list (Home and Machine). Needs-you rows are amber and carry the prompt:
  * Allow / Deny inline for a tool permission ([decided] = the optimistic answer), Answer / Review
@@ -158,6 +164,10 @@ fun SessionCard(
                 if (session.heldByTerminal) {
                     Spacer(Modifier.width(8.dp))
                     InTerminalMark()
+                }
+                if (session.isOpencode) {
+                    Spacer(Modifier.width(8.dp))
+                    OpencodeMark()
                 }
             }
             if (needsYou) {

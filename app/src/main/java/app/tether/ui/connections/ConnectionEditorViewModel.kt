@@ -354,6 +354,8 @@ internal class ConnectionEditorViewModel(
             lastConnectedAt = if (probe != null) System.currentTimeMillis() else o?.lastConnectedAt,
             lastClaudeVersion = probe?.claudeVersion ?: o?.lastClaudeVersion,
             lastHostname = probe?.hostname ?: o?.lastHostname,
+            lastPlan = o?.lastPlan,
+            lastOpencodeVersion = if (probe != null) probe.opencodeVersion else o?.lastOpencodeVersion,
         )
     }
 

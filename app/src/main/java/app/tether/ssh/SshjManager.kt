@@ -309,12 +309,13 @@ class SshjManager(
             if (probe.problem != null) {
                 report(TestStep.CLAUDE, true, error = probe.problem, detail = probeHint(probe))
             } else {
-                report(TestStep.CLAUDE, true, detail = "Claude Code ${probe.claudeVersion ?: ""} · ${probe.claudePath}".trim())
+                val found = listOfNotNull(
+                    probe.claudeVersion?.let { "Claude Code $it" },
+                    probe.opencodeVersion?.let { "opencode $it" },
+                ).joinToString(" · ")
+                report(TestStep.CLAUDE, true, detail = (if (probe.claudePath != null) "$found · ${probe.claudePath}" else found).trim())
                 step = TestStep.READY
-                report(
-                    TestStep.READY, true,
-                    detail = "Claude Code ${probe.claudeVersion ?: ""} found on ${probe.hostname}".replace("  ", " "),
-                )
+                report(TestStep.READY, true, detail = "$found found on ${probe.hostname}")
             }
             if (connections.get(connection.id) != null) {
                 runCatching { connections.markConnected(connection.id, probe.hostname, probe.claudeVersion) }
@@ -747,8 +748,10 @@ class SshjManager(
         val versionLine = values["CVER"]?.takeIf { it.isNotBlank() }
         val claudeVersion = versionLine?.let { VERSION.find(it)?.value ?: it }
         val python = values["PY"]?.takeIf { it.startsWith("Python", ignoreCase = true) }
+        val opencode = values["OCVER"]?.takeIf { it.isNotBlank() }
         val problem = when {
-            claudePath == null || claudeVersion == null -> "Claude Code isn't installed on this machine (or not on PATH)"
+            // A machine with only opencode is fine: its sessions don't need Claude Code.
+            (claudePath == null || claudeVersion == null) && opencode == null -> "Claude Code isn't installed on this machine (or not on PATH)"
             python == null -> "python3 is required on the machine"
             else -> null
         }
@@ -761,6 +764,7 @@ class SshjManager(
             pythonVersion = python?.removePrefix("Python")?.trim(),
             helperReady = values["HELPER"] == "1",
             problem = problem,
+            opencodeVersion = opencode,
         )
     }
 
@@ -846,6 +850,8 @@ class SshjManager(
             printf 'CLAUDE=%s\n' "${'$'}C"
             if [ -n "${'$'}C" ]; then printf 'CVER=%s\n' "${'$'}("${'$'}C" --version 2>/dev/null </dev/null | head -n 1)"; fi
             if [ -f "${'$'}HOME/.tether/bin/tether_helper.py" ]; then printf 'HELPER=1\n'; fi
+            OCS="${'$'}{XDG_STATE_HOME:-${'$'}HOME/.local/state}/opencode/service.json"
+            if [ -f "${'$'}OCS" ]; then printf 'OCVER=%s\n' "${'$'}(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "${'$'}OCS" | head -n 1)"; fi
             exit 0
         """.trimIndent() + "\n"
 

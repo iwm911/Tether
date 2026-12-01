@@ -37,6 +37,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /**
@@ -57,14 +59,18 @@ internal fun matchSlashCommands(text: String, commands: List<SlashCommand>): Lis
  * to ask yet. Stays empty until known, and on failure (the popup just doesn't show).
  */
 @OptIn(FlowPreview::class)
-internal fun CoroutineScope.slashCommandsFor(hub: SessionHub, target: Flow<Pair<String, String>?>): StateFlow<List<SlashCommand>> {
+internal fun CoroutineScope.slashCommandsFor(
+    hub: SessionHub,
+    target: Flow<Pair<String, String>?>,
+    backend: Flow<String?> = flowOf(null),
+): StateFlow<List<SlashCommand>> {
     val out = MutableStateFlow<List<SlashCommand>>(emptyList())
     launch {
-        target.distinctUntilChanged().debounce(300).collectLatest { t ->
+        target.combine(backend) { t, b -> t?.let { Triple(it.first, it.second, b) } }.distinctUntilChanged().debounce(300).collectLatest { t ->
             out.value = emptyList()
             if (t == null) return@collectLatest
             out.value = try {
-                hub.slashCommands(t.first, t.second)
+                hub.slashCommands(t.first, t.second, t.third)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -76,14 +82,18 @@ internal fun CoroutineScope.slashCommandsFor(hub: SessionHub, target: Flow<Pair<
 }
 
 /** Claude Code's /model choices of whatever machine [connectionId] is; empty until known and on failure. */
-internal fun CoroutineScope.modelsFor(hub: SessionHub, connectionId: Flow<String?>): StateFlow<List<ModelOption>> {
+internal fun CoroutineScope.modelsFor(
+    hub: SessionHub,
+    connectionId: Flow<String?>,
+    backend: Flow<String?> = flowOf(null),
+): StateFlow<List<ModelOption>> {
     val out = MutableStateFlow<List<ModelOption>>(emptyList())
     launch {
-        connectionId.distinctUntilChanged().collectLatest { c ->
+        connectionId.combine(backend) { c, b -> c?.let { it to b } }.distinctUntilChanged().collectLatest { t ->
             out.value = emptyList()
-            if (c == null) return@collectLatest
+            if (t == null) return@collectLatest
             out.value = try {
-                hub.models(c)
+                hub.models(t.first, t.second)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {

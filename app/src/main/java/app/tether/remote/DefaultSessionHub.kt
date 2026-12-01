@@ -1,6 +1,7 @@
 package app.tether.remote
 
 import app.tether.core.AskAnswer
+import app.tether.core.Backends
 import app.tether.core.ConnectionRepository
 import app.tether.core.ConversationState
 import app.tether.core.FollowEvent
@@ -354,6 +355,23 @@ class DefaultSessionHub(
     override suspend fun models(connectionId: String): List<ModelOption> {
         modelCache[connectionId]?.let { return it }
         return remote.listModels(connectionId).also { if (it.isNotEmpty()) modelCache[connectionId] = it }
+    }
+
+    private val backendModelCache = ConcurrentHashMap<Pair<String, String>, List<ModelOption>>()
+    private val backendCommandCache = ConcurrentHashMap<Triple<String, String, String>, List<SlashCommand>>()
+
+    override suspend fun models(connectionId: String, backend: String?): List<ModelOption> {
+        if (backend == null || backend == Backends.CLAUDE) return models(connectionId)
+        val key = connectionId to backend
+        backendModelCache[key]?.let { return it }
+        return remote.listBackendModels(connectionId, backend).also { if (it.isNotEmpty()) backendModelCache[key] = it }
+    }
+
+    override suspend fun slashCommands(connectionId: String, cwd: String, backend: String?): List<SlashCommand> {
+        if (backend == null || backend == Backends.CLAUDE) return slashCommands(connectionId, cwd)
+        val key = Triple(connectionId, cwd, backend)
+        backendCommandCache[key]?.let { return it }
+        return remote.listBackendCommands(connectionId, cwd, backend).also { if (it.isNotEmpty()) backendCommandCache[key] = it }
     }
 
     // ═══════════════════════════════════════ conversations ═══════════════════════════════════════

@@ -78,6 +78,8 @@ data class SessionChatUiState(
     val session: Session? get() = live?.session
     val readOnly: Boolean get() = agentId != null
     val heldByTerminal: Boolean get() = live?.heldByTerminal == true
+    /** An opencode session: no Shift+Tab, /model, /btw or message editing (those drive Claude Code's terminal). */
+    val opencode: Boolean get() = session?.isOpencode == true
     /** No worker runs: the next message wakes it (same id). Unknown sessions count as retired. */
     val retired: Boolean get() = session?.process != SessionProcess.LIVE
     val working: Boolean get() = conversation.status == RunStatus.WORKING
@@ -292,7 +294,7 @@ class SessionChatViewModel(
     /** Puts a sent message in the composer to edit; the next send replaces it (and everything after it). */
     fun startEdit(item: ChatItem.User) {
         val uuid = item.uuid ?: return
-        if (agentId != null || item.command || state.value.heldByTerminal) return
+        if (agentId != null || item.command || state.value.heldByTerminal || state.value.opencode) return
         val draft = _editing.value?.draft ?: composer.value.text
         _editing.value = EditingMessage(uuid = uuid, original = item.text, draft = draft)
         composer.value = TextFieldValue(item.text, TextRange(item.text.length))
@@ -370,6 +372,10 @@ class SessionChatViewModel(
      */
     private fun askAside(): Boolean {
         val question = btwQuestion(composer.value.text) ?: return false
+        if (state.value.opencode) {
+            say("/btw is a Claude Code command — opencode sessions don't have it")
+            return true
+        }
         if (question.isEmpty()) {
             say("Type a question after /btw")
             return true
@@ -420,7 +426,7 @@ class SessionChatViewModel(
     fun interrupt() = launchAction("Couldn't interrupt") { hub.interrupt(ref) }
 
     /** Shift+Tab needs a running session: a stopped one changes mode after a message wakes it. */
-    val modeChangeable: Boolean get() = agentId == null && !state.value.retired && !state.value.heldByTerminal
+    val modeChangeable: Boolean get() = agentId == null && !state.value.retired && !state.value.heldByTerminal && !state.value.opencode
 
     /**
      * The mode chip: one Shift+Tab. Returns the mode it should land on (for the chip's toast); the helper

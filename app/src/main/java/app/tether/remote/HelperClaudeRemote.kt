@@ -176,6 +176,7 @@ class HelperClaudeRemote internal constructor(
                     helperReady = o.bool("helperReady") ?: true,
                     problem = o.str("problem"),
                     plan = o.str("plan"),
+                    opencodeVersion = o.str("opencodeVersion"),
                 )
             }
         } catch (e: RemoteException) {
@@ -197,7 +198,9 @@ class HelperClaudeRemote internal constructor(
             try {
                 connections.markConnected(connectionId, result.hostname, result.claudeVersion)
                 connections.get(connectionId)?.let { c ->
-                    if (c.lastPlan != result.plan) connections.upsert(c.copy(lastPlan = result.plan))
+                    if (c.lastPlan != result.plan || c.lastOpencodeVersion != result.opencodeVersion) {
+                        connections.upsert(c.copy(lastPlan = result.plan, lastOpencodeVersion = result.opencodeVersion))
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -227,6 +230,16 @@ class HelperClaudeRemote internal constructor(
     override suspend fun listModels(connectionId: String): List<ModelOption> {
         val out = helper(connectionId, claudeArgs(connectionId) + listOf("models"), timeoutMs = 60_000)
         return decode(out, "model list") { parseModelOptions(RemoteJson.parseObject(it)?.arr("models")) }
+    }
+
+    override suspend fun listBackendModels(connectionId: String, backend: String): List<ModelOption> {
+        val out = helper(connectionId, listOf("models", "--backend", backend), timeoutMs = 30_000)
+        return decode(out, "model list") { parseModelOptions(RemoteJson.parseObject(it)?.arr("models")) }
+    }
+
+    override suspend fun listBackendCommands(connectionId: String, cwd: String, backend: String): List<SlashCommand> {
+        val out = helper(connectionId, listOf("commands", "--backend", backend, "--cwd", cwd), timeoutMs = 30_000)
+        return decode(out, "command list") { parseSlashCommands(RemoteJson.parseObject(it)?.arr("commands")) }
     }
 
     // ═══════════════════════════════════════ SessionRemote (one-session model) ═══════════════════════════════════════
