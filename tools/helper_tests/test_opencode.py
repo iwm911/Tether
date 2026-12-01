@@ -111,6 +111,9 @@ class FakeOpencode(object):
                         return self.answer({"data": known[0]})
                     if not rest and method == "PATCH":
                         return self.answer({"data": known[0]})
+                    if len(rest) == 2 and rest[0] == "message":
+                        hit = [m for m in fake.messages if m["id"] == rest[1]]
+                        return self.answer({"data": hit[0]} if hit else {"message": "no message"}, 200 if hit else 404)
                     if rest == ["message"]:
                         msgs = list(fake.messages)
                         if "order=desc" in query:
@@ -203,6 +206,25 @@ class OpencodeTest(unittest.TestCase):
         self.assertEqual(json.loads(p["inputJson"]), {"command": "echo hi"})
         self.assertNotIn("requestId", p)  # helper-side only
 
+    def test_permission_card_shows_the_whole_call(self):
+        # opencode splits "echo a && echo b" into two resources; Allow approves the whole call.
+        split = dict(PERMISSION, resources=["echo a", "echo b"], save=["echo *", "echo *"],
+                     source={"type": "tool", "messageID": "msg_run", "id": "call-ab"})
+        self.fake.messages = [USER, {"id": "msg_run", "time": {"created": 1}, "type": "assistant", "content": [
+            {"type": "tool", "id": "call-ab", "name": "shell",
+             "state": {"status": "running", "input": {"command": "echo a && echo b"}}}]}]
+        self.fake.active = {SID: {"type": "running"}}
+        self.fake.permissions = [split]
+        p = self.h.oc_sessions()[0]["pending"]
+        self.assertEqual(json.loads(p["inputJson"]), {"command": "echo a && echo b"})
+        self.assertIn("Always allows echo *", p["summary"])
+        self.assertEqual(p["summary"].count("echo *"), 1)
+
+    def test_permission_card_without_its_message_joins_the_parts(self):
+        split = dict(PERMISSION, resources=["echo a", "echo b"], source={"type": "tool", "messageID": "gone", "id": "x"})
+        p = self.h.oc_permission_pending(split, CWD, SID)
+        self.assertEqual(json.loads(p["inputJson"]), {"command": "echo a && echo b"})
+
     def test_a_form_is_a_question(self):
         self.fake.active = {SID: {"type": "running"}}
         self.fake.forms = [FORM]
@@ -269,6 +291,40 @@ class OpencodeTest(unittest.TestCase):
         done = dict(WRITING, time={"created": 1, "completed": 2})
         self.assertEqual(self.h.oc_lines(done, SID, CWD)[0]["message"]["content"],
                          [{"type": "text", "text": "It printed"}])
+
+    def test_denied_and_interrupted_tool_calls(self):
+        msg = {"id": "m", "time": {"created": 1, "completed": 2}, "type": "assistant", "content": [
+            {"type": "tool", "id": "c1", "name": "shell", "state": {
+                "status": "error", "input": {"command": "rm x"},
+                "error": {"type": "permission.rejected", "message": "not now"}}},
+            {"type": "tool", "id": "c2", "name": "shell", "state": {
+                "status": "error", "input": {"command": "sleep 9"}, "error": {"type": "aborted"}}}]}
+        res = [l["message"]["content"][0]["content"] for l in self.h.oc_lines(msg, SID, CWD) if l["type"] == "user"]
+        self.assertEqual(res, ["The user doesn't want to proceed with this tool use. not now",
+                               "[Request interrupted by user]"])
+
+    def test_attached_image_shows_its_path(self):
+        msg = dict(USER, text="look", files=[{"mime": "image/png", "name": "red.png", "data": "AAAA",
+                                               "source": {"type": "uri", "uri": "file:///tmp/up/red.png"}}])
+        self.assertEqual(self.h.oc_lines(msg, SID, CWD)[0]["message"]["content"], "look\n/tmp/up/red.png")
+
+    def test_retrying_turn_says_so(self):
+        f = self.h.OcFollower(SID)
+        retrying = {"id": "msg_r", "time": {"created": 1}, "type": "assistant", "content": [],
+                    "retry": {"attempt": 5, "error": {"type": "provider.transport", "message": "ECONNREFUSED"}}}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            f.show_retry([USER, retrying])
+            f.show_retry([USER, dict(retrying, retry=None, time={"created": 1, "completed": 2})])
+        evs = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual(evs, [{"e": "status", "verb": "Retrying — ECONNREFUSED (attempt 5)"}, {"e": "status"}])
+
+    def test_sessions_lists_opencode_next_to_claude_code(self):
+        # No ~/.claude in this home (Claude Code's side may still see the real daemon): opencode's session shows.
+        out = self.run_main(["sessions"])
+        ids = [s["sessionId"] for s in out[0]["sessions"]]
+        self.assertIn(SID, ids)
+        self.assertNotIn(CHILD["id"], ids)
 
     def test_interrupted_turn(self):
         self.assertEqual(self.h.oc_lines(IDLE, SID, CWD)[0]["message"]["content"], "[Request interrupted by user]")

@@ -6614,18 +6614,21 @@ def oc_short(sid):
     return sid[-8:]
 
 
+OC_POLL_TIMEOUT = 3  # per call while listing: a hung service must not stall watch (and Claude Code's sessions)
+
+
 def oc_pending(sid, cwd):
     """The session's open permission request or form (question), as a SessionPending, or None."""
     try:
-        perms = oc_call("GET", "/api/session/%s/permission" % sid) or []
-    except HelperError:
+        perms = oc_call("GET", "/api/session/%s/permission" % sid, timeout=OC_POLL_TIMEOUT) or []
+    except Exception:  # noqa -- opencode trouble never breaks the listing
         perms = []
     for p in perms if isinstance(perms, list) else []:
         if isinstance(p, dict) and p.get("id"):
-            return oc_permission_pending(p, cwd)
+            return oc_permission_pending(p, cwd, sid)
     try:
-        forms = oc_call("GET", "/api/session/%s/form" % sid) or []
-    except HelperError:
+        forms = oc_call("GET", "/api/session/%s/form" % sid, timeout=OC_POLL_TIMEOUT) or []
+    except Exception:  # noqa
         forms = []
     for f in forms if isinstance(forms, list) else []:
         if isinstance(f, dict) and f.get("id"):
@@ -6633,13 +6636,36 @@ def oc_pending(sid, cwd):
     return None
 
 
-def oc_permission_pending(p, cwd):
+def oc_tool_call(sid, src):
+    """(name, input) of the tool call a permission request is for, read from its message; None when not found."""
+    if not sid or not src.get("messageID") or not src.get("id"):
+        return None
+    try:
+        msg = oc_call("GET", "/api/session/%s/message/%s" % (sid, src["messageID"]), timeout=OC_POLL_TIMEOUT)
+    except Exception:  # noqa
+        return None
+    for c in (msg or {}).get("content") or [] if isinstance(msg, dict) else []:
+        if isinstance(c, dict) and c.get("type") == "tool" and c.get("id") == src["id"]:
+            inp = (c.get("state") or {}).get("input") if isinstance(c.get("state"), dict) else None
+            if isinstance(inp, dict):
+                return c.get("name") or "", inp
+    return None
+
+
+def oc_permission_pending(p, cwd, sid=None):
     action = p.get("action") or ""
     res = [r for r in (p.get("resources") or []) if isinstance(r, str)]
     tool = oc_tool_name(action)
     meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
-    if tool == "Bash":
-        inp = {"command": res[0] if res else ""}
+    src = p.get("source") if isinstance(p.get("source"), dict) else {}
+    # The card shows what Allow approves: the whole tool call. The request's resources are its parts ("echo a &&
+    # echo b" asks for ["echo a", "echo b"]).
+    call = oc_tool_call(sid, src)
+    if call is not None:
+        tool = oc_tool_name(call[0]) if call[0] else tool
+        inp = oc_tool_input(call[0] or action, call[1], cwd)
+    elif tool == "Bash":
+        inp = {"command": " && ".join(res)}
     elif tool in ("Read", "Write", "Edit", "MultiEdit"):
         fp = res[0] if res else ""
         inp = {"file_path": fp if fp.startswith("/") or not cwd else os.path.normpath(os.path.join(cwd, fp))}
@@ -6651,7 +6677,13 @@ def oc_permission_pending(p, cwd):
         inp.update({k: v for k, v in meta.items() if isinstance(v, (str, int, float, bool))})
     summary = p.get("message") if isinstance(p.get("message"), str) and p.get("message") else \
         ("%s: %s" % (action, ", ".join(res)) if res else action)
-    src = p.get("source") if isinstance(p.get("source"), dict) else {}
+    save = []
+    for pat in p.get("save") or []:
+        if isinstance(pat, str) and pat not in save:
+            save.append(pat)
+    if save:
+        # "Always" saves these patterns, not just this call.
+        summary += " · Always allows %s" % ", ".join(save)
     return {"kind": "permission", "toolUseId": src.get("id") or p["id"], "toolName": tool,
             "summary": one_line(summary, 400), "inputJson": json.dumps(inp, ensure_ascii=False),
             "requestId": p["id"]}
@@ -6733,22 +6765,22 @@ def oc_make_session(info, active=None, with_pending=True):
 
 def oc_active():
     try:
-        a = oc_call("GET", "/api/session/active", timeout=5)
-    except HelperError:
+        a = oc_call("GET", "/api/session/active", timeout=OC_POLL_TIMEOUT)
+    except Exception:  # noqa
         return {}
     return a if isinstance(a, dict) else {}
 
 
 def oc_sessions(want_cwd=None, limit=SESSIONS_LIMIT, before=None):
     """opencode's top-level, unarchived sessions as Session objects, newest first ([] when opencode is absent)."""
-    if oc_endpoint() is None:
-        return []
     try:
+        if oc_endpoint() is None:
+            return []
         params = {"parentID": "null", "archived": "false", "limit": str(max(1, min(limit, 500))), "order": "desc"}
-        with oc_open("GET", "/api/session", params, timeout=5) as r:
+        with oc_open("GET", "/api/session", params, timeout=OC_POLL_TIMEOUT) as r:
             o = json.loads(r.read().decode("utf-8", "replace") or "{}")
         infos = o.get("data") if isinstance(o, dict) else None
-    except (HelperError, ValueError):
+    except Exception:  # noqa -- a timeout or reset mid-read is an OSError: opencode trouble lists nothing
         return []
     if not isinstance(infos, list):
         return []
@@ -6758,7 +6790,10 @@ def oc_sessions(want_cwd=None, limit=SESSIONS_LIMIT, before=None):
     for info in infos:
         if not isinstance(info, dict) or not info.get("id") or info.get("parentID"):
             continue
-        s = oc_make_session(info, active.get(info["id"]))
+        try:
+            s = oc_make_session(info, active.get(info["id"]))
+        except Exception:  # noqa
+            continue
         if want and not (s["cwd"] == want or s["cwd"].startswith(want.rstrip("/") + "/")):
             continue
         if before and s["updatedAt"] >= before:
@@ -6800,8 +6835,19 @@ def oc_tool_text(state):
     for c in (state or {}).get("content") or []:
         if isinstance(c, dict) and isinstance(c.get("text"), str):
             parts.append(c["text"])
-    if not parts and isinstance((state or {}).get("error"), str):
-        parts.append(state["error"])
+    err = (state or {}).get("error")
+    if not parts and isinstance(err, str):
+        parts.append(err)
+    elif not parts and isinstance(err, dict):
+        typ = err.get("type") or ""
+        msg = err.get("message") if isinstance(err.get("message"), str) else ""
+        if typ == "permission.rejected":
+            # Worded like Claude Code's denial, so the app marks the call denied (and shows the reason).
+            parts.append("The user doesn't want to proceed with this tool use." + (" " + msg if msg else ""))
+        elif "interrupt" in typ or "abort" in typ:
+            parts.append("[Request interrupted by user]")
+        else:
+            parts.append(msg or typ or "failed")
     if not parts and isinstance((state or {}).get("output"), str):
         parts.append(state["output"])
     return "\n".join(parts)
@@ -6820,7 +6866,8 @@ def oc_lines(msg, sid, cwd):
         text = msg.get("text") if isinstance(msg.get("text"), str) else ""
         for f in msg.get("files") or []:
             if isinstance(f, dict):
-                u = f.get("uri") or f.get("url") or ""
+                src = f.get("source") if isinstance(f.get("source"), dict) else {}
+                u = src.get("uri") or f.get("uri") or f.get("url") or ""
                 p = u[7:] if u.startswith("file://") else (f.get("name") or u)
                 if p:
                     text += ("\n" if text else "") + p
@@ -6985,6 +7032,7 @@ class OcFollower(object):
         self.state_due = 0.0
         self.sync_due = None
         self.status = None
+        self.retrying = False
 
     def write(self, obj):
         sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -7029,6 +7077,20 @@ class OcFollower(object):
             self.session_json = s
             sys.stdout.write('{"e":"state","session":%s}\n' % s)
 
+    def show_retry(self, msgs):
+        """A turn that keeps retrying (provider down, rate limit) says so in the status line."""
+        last = msgs[-1] if msgs else None
+        retry = last.get("retry") if isinstance(last, dict) and last.get("type") == "assistant" and \
+            not (last.get("time") or {}).get("completed") else None
+        if isinstance(retry, dict):
+            err = retry.get("error") if isinstance(retry.get("error"), dict) else {}
+            why = one_line(err.get("message") or err.get("type") or "", 120)
+            self.set_status("Retrying%s (attempt %s)" % (" — " + why if why else "", retry.get("attempt") or "?"))
+            self.retrying = True
+        elif self.retrying:
+            self.retrying = False
+            self.set_status("Working…" if self.sid in oc_active() else None)
+
     def sync(self, full=False):
         try:
             msgs = oc_messages(self.sid) if full else oc_messages(self.sid, newest=40)
@@ -7038,6 +7100,7 @@ class OcFollower(object):
         except OcUnavailable:
             return
         self.emit_lines(msgs)
+        self.show_retry(msgs)
 
     def set_status(self, verb):
         if verb != self.status:
@@ -7074,7 +7137,8 @@ class OcFollower(object):
         if typ in ("session.text.ended", "session.reasoning.ended", "session.tool.called", "session.tool.success",
                    "session.tool.failed", "session.step.ended", "session.inbox.delivered", "session.shell.ended",
                    "session.compaction.ended", "session.execution.succeeded", "session.execution.failed",
-                   "session.execution.interrupted", "session.synthetic"):
+                   "session.execution.interrupted", "session.synthetic", "session.retry.scheduled",
+                   "session.step.failed"):
             self.sync_due = now  # read the messages back now
         if typ.startswith("permission.") or typ.startswith("form.") or typ.startswith("session.execution.") or \
                 typ in ("session.renamed", "session.model.selected", "session.usage.updated"):
@@ -7223,7 +7287,7 @@ def oc_answer(sid, req):
     perm = None
     for p in perms if isinstance(perms, list) else []:
         if isinstance(p, dict) and p.get("id"):
-            perm = oc_permission_pending(p, cwd)
+            perm = oc_permission_pending(p, cwd, sid)
             break
     want = req.get("toolUseId")
     if perm is None or (want and want != perm["toolUseId"]):
