@@ -25,6 +25,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -195,7 +196,8 @@ private fun MdBlocks(
 
 @Composable
 private fun MdParagraph(inlines: List<MdInline>, palette: MdPalette, style: TextStyle, caret: Boolean) {
-    val rich = remember(inlines, palette) { buildRich(inlines, palette) }
+    val found = rememberFoundFiles(listOf(inlines))
+    val rich = remember(inlines, palette, found) { buildRich(inlines, palette, found::contains) }
     // `![alt](path)` of a file on the machine: the picture itself, under (or instead of) the text.
     val images = if (LocalChatFiles.current != null) remember(inlines) { FilePreview.inlineImages(inlines) } else emptyList()
     if (images.isEmpty()) {
@@ -231,7 +233,8 @@ private fun MdHeading(h: MdBlock.Heading, palette: MdPalette, base: TextStyle, c
         color = if (h.level >= 5) palette.muted else palette.text,
         fontStyle = base.fontStyle,
     )
-    val rich = remember(h.inlines, palette) { buildRich(h.inlines, palette) }
+    val found = rememberFoundFiles(listOf(h.inlines))
+    val rich = remember(h.inlines, palette, found) { buildRich(h.inlines, palette, found::contains) }
     val top = if (first) 0.dp else when (h.level) { 1 -> 10.dp; 2 -> 8.dp; else -> 4.dp }
     Column(Modifier.padding(top = top)) {
         RichText(rich, style, caret = caret)
@@ -316,8 +319,9 @@ private fun MdQuote(q: MdBlock.Quote, palette: MdPalette, base: TextStyle, caret
 private fun MdTable(t: MdBlock.Table, palette: MdPalette, base: TextStyle) {
     val cols = t.aligns.size.coerceAtLeast(t.header.size)
     if (cols == 0) return
-    val header = remember(t, palette) { t.header.map { buildRich(listOf(MdInline.Bold(it)), palette) } }
-    val rows = remember(t, palette) { t.rows.map { r -> r.map { buildRich(it, palette) } } }
+    val found = rememberFoundFiles(remember(t) { t.header + t.rows.flatten() })
+    val header = remember(t, palette, found) { t.header.map { buildRich(listOf(MdInline.Bold(it)), palette, found::contains) } }
+    val rows = remember(t, palette, found) { t.rows.map { r -> r.map { buildRich(it, palette, found::contains) } } }
     val cellStyle = base.copy(fontSize = base.fontSize * 0.92f, lineHeight = base.lineHeight * 0.92f)
     val shape = RoundedCornerShape(12.dp)
     val hairline = palette.rule
@@ -405,6 +409,22 @@ private fun TableCell(rich: RichContent, style: TextStyle, align: MdAlign, bg: C
     }
 }
 
+/**
+ * The file names in [inlines] that are on the machine, so are links ([ChatFiles.linkable]); outside a chat,
+ * none. Tells the chat which names are on screen while this text is.
+ */
+@Composable
+private fun rememberFoundFiles(inlines: List<List<MdInline>>): Set<String> {
+    val chat = LocalChatFiles.current ?: return emptySet()
+    val targets = remember(inlines) { inlines.flatMap(FilePreview::linkTargets).distinct() }
+    if (targets.isEmpty()) return emptySet()
+    DisposableEffect(chat, targets) {
+        chat.want(targets)
+        onDispose { chat.unwant(targets) }
+    }
+    return targets.filterTo(HashSet()) { chat.linkable(it) }
+}
+
 // ───────────────────────────── Inline → AnnotatedString ─────────────────────────────
 
 /** Annotated text plus the character ranges that are inline code (painted with a rounded background). */
@@ -418,7 +438,8 @@ internal class RichContent(val text: AnnotatedString, val codeRanges: List<IntRa
 private const val THIN_SPACE = ' '
 private const val CARET_ID = "tether.caret"
 
-internal fun buildRich(inlines: List<MdInline>, palette: MdPalette): RichContent {
+/** [linkable] says which file names (as [FilePreview.linkTargets] gives them) are on the machine and so are links. */
+internal fun buildRich(inlines: List<MdInline>, palette: MdPalette, linkable: (String) -> Boolean): RichContent {
     val ranges = ArrayList<IntRange>()
     val linkStyles = TextLinkStyles(
         style = SpanStyle(color = palette.link, textDecoration = TextDecoration.Underline),
@@ -449,7 +470,7 @@ internal fun buildRich(inlines: List<MdInline>, palette: MdPalette): RichContent
                         val prev = lastChar
                         if (prev != null && !prev.isWhitespace() && prev != '(' && prev != THIN_SPACE) putC(THIN_SPACE)
                         val start = length
-                        if (!inLink && FilePreview.isFileCode(node.code)) {
+                        if (!inLink && FilePreview.isFileCode(node.code) && linkable(node.code.trim())) {
                             withLink(LinkAnnotation.Url(FilePreview.link(node.code.trim()), linkStyles)) { withStyle(codeSpan) { put(node.code) } }
                         } else {
                             withStyle(codeSpan) { put(node.code) }
@@ -465,10 +486,11 @@ internal fun buildRich(inlines: List<MdInline>, palette: MdPalette): RichContent
                     }
                     is MdInline.Link -> {
                         if (inLink) emit(node.children, true)
+                        else if (FilePreview.kind(node.url) != null && !linkable(node.url)) emit(node.children, true)
                         else withLink(LinkAnnotation.Url(fileOrUrl(node.url), linkStyles)) { emit(node.children, true) }
                     }
                     is MdInline.Path ->
-                        if (!inLink && FilePreview.kind(node.path) != null) {
+                        if (!inLink && FilePreview.kind(node.path) != null && linkable(node.path)) {
                             withLink(LinkAnnotation.Url(FilePreview.link(node.path), linkStyles)) { withStyle(pathSpan) { put(node.path) } }
                         } else {
                             withStyle(pathSpan) { put(node.path) }

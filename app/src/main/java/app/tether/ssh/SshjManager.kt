@@ -48,6 +48,9 @@ import net.schmizz.sshj.DefaultConfig
 import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.OpenFailException
 import net.schmizz.sshj.connection.channel.direct.Session
+import net.schmizz.sshj.sftp.FileMode
+import net.schmizz.sshj.sftp.Response
+import net.schmizz.sshj.sftp.SFTPException
 import net.schmizz.sshj.transport.DisconnectListener
 import net.schmizz.sshj.transport.verification.HostKeyVerifier
 import net.schmizz.sshj.userauth.UserAuthException
@@ -200,6 +203,27 @@ class SshjManager(
                 } catch (e2: IOException) {
                     throw failureAfterDrop(connectionId, client, e2)
                 }
+            }
+        }
+    }
+
+    override suspend fun existing(connectionId: String, remotePaths: Collection<String>): Set<String> {
+        if (remotePaths.isEmpty()) return emptySet()
+        // A background check: it uses the link that is already up and never connects (or reconnects) on
+        // its own, so it can't undo a Disconnect or get around the reconnect backoff.
+        val client = pool[connectionId]?.client?.takeIf(::alive) ?: throw SshFailure("Not connected")
+        return withContext(Dispatchers.IO) {
+            try {
+                io {
+                    client.newSFTPClient().use { sftp ->
+                        val home = sftp.canonicalize(".").trimEnd('/')
+                        existingFiles(home, remotePaths) { path -> sftp.statExistence(path)?.let { it.type != FileMode.Type.DIRECTORY } }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                throw SshFailure("Couldn't look for files: ${e.message ?: "SFTP error"}", e)
             }
         }
     }
@@ -860,3 +884,21 @@ class SshjManager(
         }
     }
 }
+
+/**
+ * Which of [remotePaths] are files: [isFile] stats one absolute path (null when it doesn't exist, false for
+ * a folder). `~/` paths are resolved against [home]. A path the server refuses (permission denied, …) counts
+ * as not found, so it can't hide the others; a lost link still throws.
+ */
+internal fun existingFiles(home: String, remotePaths: Collection<String>, isFile: (String) -> Boolean?): Set<String> =
+    remotePaths.filterTo(HashSet()) { p ->
+        val path = if (p.startsWith("~/")) "$home/${p.removePrefix("~/")}" else p
+        try {
+            isFile(path) == true
+        } catch (e: SFTPException) {
+            // sshj also reports a dropped link or a timeout as SFTPException (UNKNOWN, with a cause): rethrow
+            // those, so the batch counts as unanswered rather than as files not found.
+            if (e.cause != null || e.statusCode == Response.StatusCode.UNKNOWN) throw e
+            false
+        }
+    }

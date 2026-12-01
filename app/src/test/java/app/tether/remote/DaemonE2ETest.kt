@@ -63,6 +63,7 @@ class DaemonE2ETest {
 
     private class LocalSsh(private val installHome: File) : SshManager {
         override suspend fun download(connectionId: String, remotePath: String, dest: File, onProgress: (Long, Long) -> Unit) {}
+        override suspend fun existing(connectionId: String, remotePaths: Collection<String>): Set<String> = emptySet()
         override val linkEpochs = MutableStateFlow<Map<String, Long>>(emptyMap())
         override suspend fun revalidate() {}
         override val states: StateFlow<Map<String, LinkState>> = MutableStateFlow(mapOf(CONN to LinkState.Connected(since = 0L)))

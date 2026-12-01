@@ -108,6 +108,27 @@ object FilePreview {
         return out
     }
 
+    /**
+     * The file names in [inlines] the renderer would make links (inline code naming a file, a bare path, a
+     * `[text](file)` link), exactly as it asks about them: each becomes a link only once its file is found.
+     */
+    fun linkTargets(inlines: List<MdInline>): List<String> {
+        val out = LinkedHashSet<String>()
+        fun walk(list: List<MdInline>) {
+            for (n in list) when (n) {
+                is MdInline.Code -> if (isFileCode(n.code)) out += n.code.trim()
+                is MdInline.Path -> if (kind(n.path) != null) out += n.path
+                is MdInline.Link -> if (kind(n.url) != null) out += n.url
+                is MdInline.Bold -> walk(n.children)
+                is MdInline.Italic -> walk(n.children)
+                is MdInline.Strike -> walk(n.children)
+                else -> Unit
+            }
+        }
+        walk(inlines)
+        return out.toList()
+    }
+
     /** True when the paragraph is nothing but local images (and blanks): the images replace its text. */
     fun onlyImages(inlines: List<MdInline>): Boolean = inlines.isNotEmpty() && inlines.all {
         when (it) {
@@ -116,5 +137,56 @@ object FilePreview {
             MdInline.LineBreak -> true
             else -> false
         }
+    }
+}
+
+/**
+ * Which of the files the chat names are on the machine. A name is a link only once its file is found, so
+ * a file Claude mentions before writing it isn't a dead link. A file not found is checked again after
+ * [recheckMs], then at doubling gaps up to [maxRecheckMs], so a file written soon after shows up quickly and
+ * a name that never appears costs little. A check that got no answer (no link to the machine) is retried
+ * after [retryMs]. A found file stays found. Not thread-safe: the chat uses it from the main thread.
+ */
+class FileChecks(
+    private val recheckMs: Long = RECHECK_MS,
+    private val maxRecheckMs: Long = MAX_RECHECK_MS,
+    private val retryMs: Long = RETRY_MS,
+) {
+    private val found = HashSet<String>()
+    private val nextAt = HashMap<String, Long>()
+    private val misses = HashMap<String, Int>()
+
+    fun isFound(path: String): Boolean = path in found
+
+    /** Of [paths], the ones to check at [now]: never checked, or whose next check is due. */
+    fun due(paths: Collection<String>, now: Long): List<String> = paths.filter { p ->
+        p !in found && nextAt[p].let { it == null || now >= it }
+    }
+
+    /** [checked] were looked up at [now]; [present] are the ones that exist. */
+    fun record(checked: Collection<String>, present: Set<String>, now: Long) {
+        for (p in checked) {
+            if (p in present) {
+                found += p
+                nextAt.remove(p)
+                misses.remove(p)
+            } else {
+                val n = misses[p] ?: 0
+                misses[p] = n + 1
+                val gap = (recheckMs shl n.coerceAtMost(20)).coerceAtMost(maxRecheckMs)
+                nextAt[p] = now + gap
+            }
+        }
+    }
+
+    /** The check of [paths] at [now] didn't get an answer (no link to the machine): try again soon. */
+    fun failed(paths: Collection<String>, now: Long) {
+        for (p in paths) if (p !in found) nextAt[p] = now + retryMs
+    }
+
+    companion object {
+        const val RECHECK_MS = 5_000L
+        const val MAX_RECHECK_MS = 60_000L
+        const val RETRY_MS = 1_000L
     }
 }

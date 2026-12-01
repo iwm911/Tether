@@ -699,6 +699,7 @@ class DefaultSessionHubTest {
         override fun streamLines(connectionId: String, command: String): Flow<String> = emptyFlow()
         override suspend fun upload(connectionId: String, remotePath: String, bytes: ByteArray, mode: Int) = Unit
         override suspend fun download(connectionId: String, remotePath: String, dest: java.io.File, onProgress: (Long, Long) -> Unit) {}
+        override suspend fun existing(connectionId: String, remotePaths: Collection<String>): Set<String> = emptySet()
         override suspend fun test(connection: Connection, password: String?, onProgress: (TestProgress) -> Unit) =
             Result.failure<ProbeResult>(UnsupportedOperationException())
         override suspend fun installPublicKey(connection: Connection, password: String?, publicKey: String) =
