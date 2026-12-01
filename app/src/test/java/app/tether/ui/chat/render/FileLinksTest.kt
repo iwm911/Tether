@@ -75,7 +75,7 @@ class FileLinksTest {
 
     @Test
     fun aMissingFileIsCheckedAgainLaterSoItBecomesALinkOnceWritten() {
-        val checks = FileChecks(recheckMs = 5_000)
+        val checks = FileChecks(recheckMs = 5_000, maxRecheckMs = 60_000)
         checks.record(listOf("/p/a.md"), present = emptySet(), now = 0)
         assertEquals(emptyList<String>(), checks.due(listOf("/p/a.md"), now = 4_999))
         assertEquals(listOf("/p/a.md"), checks.due(listOf("/p/a.md"), now = 5_000))
@@ -84,10 +84,25 @@ class FileLinksTest {
     }
 
     @Test
-    fun aFailedCheckIsRetriedLater() {
-        val checks = FileChecks(recheckMs = 5_000)
-        checks.failed(listOf("/p/a.md"), now = 0) // the machine couldn't be reached
-        assertEquals(emptyList<String>(), checks.due(listOf("/p/a.md"), now = 1_000))
-        assertEquals(listOf("/p/a.md"), checks.due(listOf("/p/a.md"), now = 5_000))
+    fun aNameThatStaysMissingIsCheckedLessAndLessOften() {
+        val checks = FileChecks(recheckMs = 5_000, maxRecheckMs = 60_000)
+        var now = 0L
+        val gaps = ArrayList<Long>()
+        repeat(7) {
+            checks.record(listOf("/p/a.md"), present = emptySet(), now = now)
+            var next = now
+            while (checks.due(listOf("/p/a.md"), next).isEmpty()) next += 1_000
+            gaps += next - now
+            now = next
+        }
+        assertEquals(listOf(5_000L, 10_000L, 20_000L, 40_000L, 60_000L, 60_000L, 60_000L), gaps)
+    }
+
+    @Test
+    fun aCheckWithNoLinkIsRetriedSoon() {
+        val checks = FileChecks(recheckMs = 5_000, retryMs = 1_000)
+        checks.failed(listOf("/p/a.md"), now = 0) // not connected yet
+        assertEquals(emptyList<String>(), checks.due(listOf("/p/a.md"), now = 999))
+        assertEquals(listOf("/p/a.md"), checks.due(listOf("/p/a.md"), now = 1_000))
     }
 }

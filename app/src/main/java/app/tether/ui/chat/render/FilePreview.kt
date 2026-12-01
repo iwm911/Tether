@@ -142,19 +142,25 @@ object FilePreview {
 
 /**
  * Which of the files the chat names are on the machine. A name is a link only once its file is found, so
- * a file Claude mentions before writing it isn't a dead link. A file not found (or a check that failed) is
- * checked again after [recheckMs], so its name becomes a link soon after the file appears. A found file
- * stays found. Not thread-safe: the chat uses it from the main thread.
+ * a file Claude mentions before writing it isn't a dead link. A file not found is checked again after
+ * [recheckMs], then at doubling gaps up to [maxRecheckMs], so a file written soon after shows up quickly and
+ * a name that never appears costs little. A check that got no answer (no link to the machine) is retried
+ * after [retryMs]. A found file stays found. Not thread-safe: the chat uses it from the main thread.
  */
-class FileChecks(private val recheckMs: Long = RECHECK_MS) {
+class FileChecks(
+    private val recheckMs: Long = RECHECK_MS,
+    private val maxRecheckMs: Long = MAX_RECHECK_MS,
+    private val retryMs: Long = RETRY_MS,
+) {
     private val found = HashSet<String>()
-    private val lastMiss = HashMap<String, Long>()
+    private val nextAt = HashMap<String, Long>()
+    private val misses = HashMap<String, Int>()
 
     fun isFound(path: String): Boolean = path in found
 
-    /** Of [paths], the ones to check at [now]: never checked, or missing at a check [recheckMs] or more ago. */
+    /** Of [paths], the ones to check at [now]: never checked, or whose next check is due. */
     fun due(paths: Collection<String>, now: Long): List<String> = paths.filter { p ->
-        p !in found && lastMiss[p].let { it == null || now - it >= recheckMs }
+        p !in found && nextAt[p].let { it == null || now >= it }
     }
 
     /** [checked] were looked up at [now]; [present] are the ones that exist. */
@@ -162,19 +168,25 @@ class FileChecks(private val recheckMs: Long = RECHECK_MS) {
         for (p in checked) {
             if (p in present) {
                 found += p
-                lastMiss.remove(p)
+                nextAt.remove(p)
+                misses.remove(p)
             } else {
-                lastMiss[p] = now
+                val n = misses[p] ?: 0
+                misses[p] = n + 1
+                val gap = (recheckMs shl n.coerceAtMost(20)).coerceAtMost(maxRecheckMs)
+                nextAt[p] = now + gap
             }
         }
     }
 
-    /** The check of [paths] at [now] didn't get an answer (machine unreachable): try again later. */
+    /** The check of [paths] at [now] didn't get an answer (no link to the machine): try again soon. */
     fun failed(paths: Collection<String>, now: Long) {
-        for (p in paths) if (p !in found) lastMiss[p] = now
+        for (p in paths) if (p !in found) nextAt[p] = now + retryMs
     }
 
     companion object {
         const val RECHECK_MS = 5_000L
+        const val MAX_RECHECK_MS = 60_000L
+        const val RETRY_MS = 1_000L
     }
 }
