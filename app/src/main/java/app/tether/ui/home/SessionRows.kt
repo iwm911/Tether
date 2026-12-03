@@ -92,6 +92,12 @@ fun InTerminalMark(modifier: Modifier = Modifier) {
     MiniBadge("in terminal", TetherTheme.colors.info, modifier, icon = Icons.Rounded.Terminal)
 }
 
+/** The small "opencode" mark: the session runs in opencode, not Claude Code. */
+@Composable
+fun OpencodeMark(modifier: Modifier = Modifier) {
+    MiniBadge("opencode", TetherTheme.colors.faint, modifier, mono = true)
+}
+
 /**
  * One row of the session list (Home and Machine). Needs-you rows are amber and carry the prompt:
  * Allow / Deny inline for a tool permission ([decided] = the optimistic answer), Answer / Review
@@ -159,6 +165,10 @@ fun SessionCard(
                     Spacer(Modifier.width(8.dp))
                     InTerminalMark()
                 }
+                if (session.isOpencode) {
+                    Spacer(Modifier.width(8.dp))
+                    OpencodeMark()
+                }
             }
             if (needsYou) {
                 NeedsYouBody(session, decided, onOpen, onAllow, onDeny)
@@ -201,7 +211,7 @@ private fun NeedsYouBody(session: Session, decided: Boolean?, onOpen: () -> Unit
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.QuestionAnswer, null, tint = TetherTheme.colors.clay, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Claude has a question", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(if (session.isOpencode) "opencode has a question" else "Claude has a question", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             val q = runCatching { AskQuestions.parse(pending.inputJson).questions.firstOrNull()?.question }.getOrNull() ?: pending.summary
             if (q.isNotBlank()) {

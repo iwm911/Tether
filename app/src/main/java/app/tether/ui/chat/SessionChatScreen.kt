@@ -142,7 +142,7 @@ fun SessionChatScreen(
             agentId = agentId,
             settings = container.settings.settings,
             machine = container.connections.connections.map { list -> list.firstOrNull { it.id == ref.connectionId } },
-            loadCommands = { conn, cwd -> container.sessions.slashCommands(conn, cwd) },
+            loadCommands = { conn, cwd -> container.sessions.slashCommands(conn, cwd, container.sessions.session(ref)?.backend) },
             bindDraft = { composer, scope ->
                 if (agentId == null) {
                     Drafts.init(container.app)
@@ -280,7 +280,8 @@ fun SessionChatScreen(
                         )
                         SessionOverflowMenu(
                             rawView = rawView,
-                            canStop = !state.readOnly && !state.heldByTerminal && !state.retired,
+                            // opencode's service never stops a session: Esc (interrupt) is all there is.
+                            canStop = !state.readOnly && !state.heldByTerminal && !state.retired && !state.opencode,
                             canRemove = !state.readOnly && !state.heldByTerminal && state.session != null,
                             onCopySession = {
                                 clipboard.setText(AnnotatedString(ref.sessionId))
@@ -336,7 +337,8 @@ fun SessionChatScreen(
                     if (raw) {
                         RawItemsList(state.items, contentPadding = listPadding)
                     } else {
-                        val onEdit: ((ChatItem.User) -> Unit)? = if (!state.readOnly && !state.heldByTerminal) vm::startEdit else null
+                        val onEdit: ((ChatItem.User) -> Unit)? =
+                            if (!state.readOnly && !state.heldByTerminal && !state.opencode) vm::startEdit else null
                         CompositionLocalProvider(
                             LocalChatCwd provides conv.cwd, LocalSubagentLinks provides subagentLinks,
                             LocalWorkflowAgents provides workflowAgents, LocalEditMessage provides onEdit,
@@ -380,12 +382,14 @@ fun SessionChatScreen(
                 if (dialog != null) {
                     SessionDialogPanel(dialog, busy = state.pressing, onKeys = vm::pressKeys)
                 } else {
-                    DecisionPanel(
-                        pending = conv.pendingPermissions,
-                        respondingIds = respondingIds,
-                        onRespond = onRespond,
-                        respondErrors = state.respondErrors,
-                    )
+                    CompositionLocalProvider(LocalAgentName provides if (state.opencode) "opencode" else "Claude") {
+                        DecisionPanel(
+                            pending = conv.pendingPermissions,
+                            respondingIds = respondingIds,
+                            onRespond = onRespond,
+                            respondErrors = state.respondErrors,
+                        )
+                    }
                 }
                 val s = state.session
                 AnimatedVisibility(s != null && s.needsYou && s.handoff && dialog == null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
@@ -421,6 +425,8 @@ fun SessionChatScreen(
                         placeholder = when {
                             editing != null -> "Edit your message…"
                             state.items.isEmpty() && !conv.loadingHistory -> "How can I help you today?"
+                            state.opencode && state.working -> "Add a message — opencode reads it next…"
+                            state.opencode -> "Reply to opencode…"
                             state.working -> "Add a message — Claude reads it next…"
                             else -> "Reply to Claude…"
                         },
@@ -429,12 +435,13 @@ fun SessionChatScreen(
                         working = state.working,
                         onStop = vm::interrupt,
                         permissionMode = state.permissionMode,
-                        onCycleMode = vm::cycleMode,
+                        // Mode and model switches type into Claude Code's terminal: an opencode session has neither.
+                        onCycleMode = if (state.opencode) null else vm::cycleMode,
                         modeEnabled = !state.retired,
-                        onSelectMode = vm::setMode,
+                        onSelectMode = if (state.opencode) null else vm::setMode,
                         model = state.model,
                         models = conv.models.ifEmpty { machineModels },
-                        onSelectModel = vm::setModel,
+                        onSelectModel = if (state.opencode) null else vm::setModel,
                         commands = (conv.commands + slash).distinctBy { it.name.removePrefix("/") },
                         hint = sessionComposerHint(state),
                         onError = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
@@ -461,7 +468,11 @@ fun SessionChatScreen(
     if (confirmRemove) {
         ConfirmSessionDialog(
             title = "Remove this session?",
-            body = "It is stopped and removed from Claude Code's list on ${state.machineName ?: "the machine"}. The transcript file stays on disk.",
+            body = if (state.opencode) {
+                "It is archived in opencode on ${state.machineName ?: "the machine"} and leaves this list. opencode keeps the conversation."
+            } else {
+                "It is stopped and removed from Claude Code's list on ${state.machineName ?: "the machine"}. The transcript file stays on disk."
+            },
             confirm = "Remove",
             danger = true,
             onConfirm = { confirmRemove = false; vm.remove() },

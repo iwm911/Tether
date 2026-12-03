@@ -18,6 +18,15 @@ import kotlinx.serialization.json.JsonPrimitive
  */
 
 /** Identifies one Claude Code session on one machine. Route-safe (no slashes). */
+/** Which coding agent runs a session ([Session.backend] on the wire; absent = Claude Code). */
+object Backends {
+    const val CLAUDE = "claude"
+    /** opencode, through its background service (`opencode service`). */
+    const val OPENCODE = "opencode"
+
+    fun label(backend: String?): String = if (backend == OPENCODE) "opencode" else "Claude Code"
+}
+
 @Serializable
 data class SessionRef(val connectionId: String, val sessionId: String) {
     /** The daemon's short id (first 8 hex chars of the session id). */
@@ -145,6 +154,8 @@ data class SessionChild(val id: String = "", val href: String? = null, val kind:
 data class Session(
     val sessionId: String,
     val short: String = sessionId.take(8),
+    /** The agent running it: null / [Backends.CLAUDE] = Claude Code, [Backends.OPENCODE] = opencode. */
+    val backend: String? = null,
     val cwd: String = "",
     val name: String = "",
     val intent: String? = null,
@@ -182,6 +193,8 @@ data class Session(
     val needsYou: Boolean get() = state == SessionState.NEEDS_YOU
     val heldByTerminal: Boolean get() = heldBy == Holder.TERMINAL
     val isLive: Boolean get() = process == SessionProcess.LIVE
+    /** An opencode session: no terminal behind it, so no keys, Shift+Tab, /btw or message editing. */
+    val isOpencode: Boolean get() = backend == Backends.OPENCODE
     /** Name, else the first prompt, else the project folder. */
     val title: String
         get() = name.trim().ifEmpty { null }
@@ -370,6 +383,8 @@ data class NewSessionRequest(
     val trust: Boolean = false,
     /** Tell Claude it can show images and Markdown files on the phone (Settings › Let Claude show files). */
     val showFiles: Boolean = false,
+    /** The agent to start: null = Claude Code, [Backends.OPENCODE] = opencode. */
+    val backend: String? = null,
 )
 
 sealed interface NewSessionResult {

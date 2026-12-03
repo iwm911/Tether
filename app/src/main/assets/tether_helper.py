@@ -47,6 +47,14 @@ Machine
                                  /model list for this account (asked once per Claude version and account, cached)
 Global option: --claude PATH (explicit claude binary).
 
+opencode
+    When opencode's background service runs (`opencode service`, state in ~/.local/state/opencode/service.json),
+    its top-level sessions ("ses_…" ids, Session.backend "opencode") are listed by sessions / watch next to Claude
+    Code's, and follow / send / answer / ask / interrupt / stop / rm / transcript take their ids too (rm archives).
+    new with stdin {backend: "opencode", cwd, prompt, model?: "provider/model[:variant]", permissionMode?
+    (plan | bypassPermissions)} starts one. models / commands take --backend opencode. key, btw and rewind are
+    refused (EINVAL): they need Claude Code's terminal.
+
 Older helpers kept Tether's own runs in ~/.tether/runs/; this one ignores that folder. Those
 conversations are ordinary Claude Code sessions and show up through their transcripts.
 """
@@ -392,6 +400,9 @@ def cmd_probe(opts):
             problem = "Claude Code was not found on this machine. Install it, or set its path in the machine settings."
     except HelperError as e:
         problem = str(e)
+    oc_ver = oc_version() if oc_endpoint() else None
+    if oc_ver and not path:
+        problem = None  # an opencode-only machine is fine: its sessions work without Claude Code
     uname = platform.uname()
     os_name = uname[0]
     if os_name == "Linux":
@@ -415,6 +426,8 @@ def cmd_probe(opts):
         "problem": problem,
         "plan": claude_plan(),
         "daemon": dict((k, v) for k, v in daemon_status().items() if k in ("running", "proto", "version", "auth")),
+        # opencode's background service, when it runs here (its sessions are listed next to Claude Code's).
+        "opencodeVersion": oc_ver,
     })
 
 
@@ -1953,6 +1966,8 @@ def cmd_commands(opts):
     """Slash commands Claude Code offers in a folder: its built-ins plus what it would load from disk (user and
     project commands and skills, enabled plugins). Read from files, never by running `claude` (decision 1).
     Cached per folder for a few minutes."""
+    if opts.get("backend") == OC_BACKEND:
+        return emit({"commands": oc_commands(opts.get("cwd") and os.path.abspath(os.path.expanduser(opts["cwd"])))})
     cwd = os.path.abspath(os.path.expanduser(opts.get("cwd") or HOME))
     if not os.path.isdir(cwd):
         cwd = HOME
@@ -2073,6 +2088,8 @@ def cmd_models(opts):
     """Claude Code's /model choices for this machine's account, as its initialize reply lists them. Asking costs a
     short `claude -p` start, so the answer is cached until Claude Code's version or the account's model list
     changes (or 12 hours pass). Falls back to the aliases plus the account's cached extra models."""
+    if opts.get("backend") == OC_BACKEND:
+        return emit({"models": oc_models(), "source": OC_BACKEND})
     cache_path = os.path.join(CACHE_DIR, "models.json")
     try:
         path, login_path = resolve_claude(opts.get("claude"))
@@ -3752,9 +3769,10 @@ def int_opt(opts, name, default=None):
 
 def cmd_sessions_v2(opts):
     facts = TranscriptFacts()
-    out = build_sessions(Sources(), facts, opts.get("cwd"), max(1, int_opt(opts, "limit", SESSIONS_LIMIT)),
-                         int_opt(opts, "before"))
+    limit = max(1, int_opt(opts, "limit", SESSIONS_LIMIT))
+    out = build_sessions(Sources(), facts, opts.get("cwd"), limit, int_opt(opts, "before"))
     facts.save()
+    out = merge_sessions(out, oc_sessions(opts.get("cwd"), limit, int_opt(opts, "before")), limit)
     emit({"sessions": out})
 
 
@@ -3841,8 +3859,21 @@ def cmd_watch_v2(opts):
     records = None
     last_records = 0.0
     records_ok = 0.0
+    claude_sessions = []
+    oc_list, oc_json, last_oc, oc_ok = [], None, 0.0, 0.0
     while True:
         t = time.time()
+        oc_changed = False
+        if t - last_oc >= 2:
+            last_oc = t
+            try:
+                fresh_oc = oc_sessions(want_cwd, limit, strict=True)
+                oc_ok = t
+            except Exception:  # noqa -- a blip: keep showing the last list for a while, not "all removed"
+                fresh_oc = oc_list if t - oc_ok <= WATCH_RECORDS_STALE else []
+            j = json.dumps(fresh_oc, sort_keys=True)
+            if j != oc_json:
+                oc_list, oc_json, oc_changed = fresh_oc, j, True
         sig = watch_signature(want_cwd)
         if t - last_records >= 5 or sig != last_sig:
             fresh = daemon_records()
@@ -3851,11 +3882,13 @@ def cmd_watch_v2(opts):
                 records, records_ok = fresh, t
             elif t - records_ok > WATCH_RECORDS_STALE:
                 records = None  # down for a while: registry_records stand in (see Sources)
-        if sig != last_sig or t - last_build >= 10 or last is None:
-            last_sig = sig
-            last_build = t
-            src = Sources(daemon=False, records=records)
-            sessions = build_sessions(src, facts, want_cwd, limit)
+        if sig != last_sig or t - last_build >= 10 or last is None or oc_changed:
+            if sig != last_sig or t - last_build >= 10 or last is None:
+                last_sig = sig
+                last_build = t
+                src = Sources(daemon=False, records=records)
+                claude_sessions = build_sessions(src, facts, want_cwd, limit)
+            sessions = merge_sessions(claude_sessions, oc_list, limit)
             cur = collections.OrderedDict((s["sessionId"], json.dumps(s, ensure_ascii=False, separators=(",", ":")))
                                           for s in sessions)
             if last is None:
@@ -5184,6 +5217,8 @@ SHOW_FILES_PROMPT = (
 
 def cmd_new(opts):
     req = read_request()
+    if req.get("backend") == OC_BACKEND:
+        return emit(oc_new(req))
     cwd = session_cwd(req.get("cwd"))
     prompt = req.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -6372,13 +6407,1049 @@ def remove_uploads_of(tpath):
 
 # ───────────────────────────────────────── main ─────────────────────────────────────────
 
+# ───────────────────────────────────────── opencode ─────────────────────────────────────────
+#
+# opencode (v2) runs a background service with an HTTP API on 127.0.0.1 (`opencode service`); its URL and
+# password are in ~/.local/state/opencode/service.json. Its sessions (ids "ses_…") are listed and driven next
+# to Claude Code's: `sessions` / `watch` merge them in (backend "opencode"), and every per-session command routes
+# a "ses_…" id here. `follow` turns opencode's messages into Claude Code transcript lines, so the app reads both
+# the same way. Anything that needs Claude Code's terminal (keys, Shift+Tab, /btw, /rewind) is refused.
+# A machine without opencode, or with its service stopped, simply has no opencode sessions.
+
+OC_ID_RE = re.compile(r"^ses_[0-9A-Za-z]{8,64}$")
+OC_USER = "opencode"
+OC_TIMEOUT = 10
+OC_BACKEND = "opencode"
+OC_SESSION_COMMANDS = ("follow", "send", "answer", "ask", "interrupt", "stop", "rm", "transcript", "key",
+                       "btw", "rewind")
+
+
+def oc_state_home():
+    return os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+
+
+def oc_config_home():
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+
+
+def is_oc_session(v):
+    return bool(OC_ID_RE.match((v or "").strip()))
+
+
+_oc_endpoint = [None]
+
+
+def oc_endpoint(refresh=False):
+    """(url, password) of the running opencode service, or None when it is not running."""
+    if _oc_endpoint[0] is not None and not refresh:
+        return _oc_endpoint[0]
+    st = read_json(os.path.join(oc_state_home(), "opencode", "service.json"), None)
+    if not isinstance(st, dict) or not isinstance(st.get("url"), str):
+        return None
+    pid = st.get("pid")
+    if isinstance(pid, int) and not pid_alive(pid):
+        return None
+    pw = st.get("password")
+    if not isinstance(pw, str) or not pw:
+        cfg = read_json(os.path.join(oc_config_home(), "opencode", "service.json"), None)
+        pw = cfg.get("password") if isinstance(cfg, dict) and isinstance(cfg.get("password"), str) else ""
+    url = st["url"].rstrip("/")
+    if not re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", url):
+        return None  # only ever talk to a local service
+    _oc_endpoint[0] = (url, pw, st.get("version") if isinstance(st.get("version"), str) else None)
+    return _oc_endpoint[0]
+
+
+def oc_query(params):
+    """Query string; a dict value is a deepObject (location[directory]=…)."""
+    try:
+        from urllib.parse import quote
+    except ImportError:  # pragma: no cover
+        from urllib import quote
+    parts = []
+    for k, v in (params or {}).items():
+        if v is None:
+            continue
+        if isinstance(v, dict):
+            for k2, v2 in v.items():
+                if v2 is not None:
+                    parts.append("%s[%s]=%s" % (quote(k), quote(k2), quote(str(v2), safe="")))
+        else:
+            parts.append("%s=%s" % (quote(k), quote(str(v), safe="")))
+    return ("?" + "&".join(parts)) if parts else ""
+
+
+class OcUnavailable(HelperError):
+    code = "ENODAEMON"
+
+
+def oc_open(method, path, params=None, body=None, timeout=OC_TIMEOUT, retry=True):
+    import base64
+    try:
+        import urllib.request as urlreq
+        import urllib.error as urlerr
+    except ImportError:  # pragma: no cover
+        raise OcUnavailable("opencode needs Python 3 on this machine.")
+    ep = oc_endpoint()
+    if ep is None:
+        raise OcUnavailable("opencode is not running on this machine. Start it with `opencode service start`.")
+    url, pw, _v = ep
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urlreq.Request(url + path + oc_query(params), data=data, method=method)
+    req.add_header("Authorization", "Basic " + base64.b64encode(("%s:%s" % (OC_USER, pw)).encode()).decode())
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    req.add_header("Accept", "application/json")
+    # The service is on loopback: never go through a proxy from the environment.
+    opener = urlreq.build_opener(urlreq.ProxyHandler({}))
+    try:
+        return opener.open(req, timeout=timeout)
+    except urlerr.HTTPError as e:
+        raw = b""
+        try:
+            raw = e.read()
+        except Exception:  # noqa
+            pass
+        msg = None
+        try:
+            o = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            o = None
+        if isinstance(o, dict):
+            for cand in (o.get("message"), o.get("error"), o.get("data"), o.get("_tag")):
+                if isinstance(cand, dict):
+                    cand = cand.get("message")
+                if isinstance(cand, str) and cand.strip():
+                    msg = cand.strip()
+                    break
+        code = {404: "ENOSESSION", 401: "EAUTH", 403: "EAUTH", 409: "ESTALE"}.get(e.code, "EDAEMON")
+        raise coded_error("opencode: %s" % (msg or "HTTP %d" % e.code), code)
+    except (urlerr.URLError, socket.error, OSError) as e:
+        if retry and oc_endpoint(refresh=True) is not None:
+            return oc_open(method, path, params, body, timeout, retry=False)
+        raise OcUnavailable("Couldn't reach opencode on this machine (%s)." % (getattr(e, "reason", None) or e))
+
+
+def oc_call(method, path, params=None, body=None, timeout=OC_TIMEOUT):
+    """JSON body of one API call; {"data": x} answers are unwrapped to x."""
+    with oc_open(method, path, params, body, timeout) as r:
+        raw = r.read()
+    if not raw.strip():
+        return None
+    try:
+        o = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+    return o.get("data") if isinstance(o, dict) and "data" in o else o
+
+
+def oc_page(path, params=None, cap=5000):
+    """Every item of a cursor-paged list (in the order the API gives them)."""
+    out = []
+    params = dict(params or {})
+    first = True
+    while True:
+        with oc_open("GET", path, params) as r:
+            o = json.loads(r.read().decode("utf-8", "replace") or "{}")
+        data = o.get("data") if isinstance(o, dict) else None
+        if not isinstance(data, list) or not data:
+            break
+        out.extend(data)
+        nxt = ((o.get("cursor") or {}) if isinstance(o, dict) else {}).get("next")
+        if not nxt or len(out) >= cap:
+            break
+        if first:
+            params = {k: v for k, v in params.items() if k not in ("order",)}
+            first = False
+        params["cursor"] = nxt
+    return out
+
+
+def oc_version():
+    ep = oc_endpoint()
+    if ep and ep[2]:
+        return ep[2]
+    try:
+        info = oc_call("GET", "/api/info", timeout=3)
+        return info.get("version") if isinstance(info, dict) else None
+    except HelperError:
+        return None
+
+
+# ── sessions ──
+
+OC_TOOL_NAMES = {"shell": "Bash", "bash": "Bash", "read": "Read", "write": "Write", "edit": "Edit", "patch": "Edit",
+                 "multiedit": "MultiEdit", "glob": "Glob", "grep": "Grep", "list": "LS", "ls": "LS",
+                 "webfetch": "WebFetch", "websearch": "WebSearch", "todowrite": "TodoWrite", "todoread": "TodoRead",
+                 "question": "AskUserQuestion", "task": "Task", "skill": "Skill"}
+OC_INPUT_KEYS = {"path": "file_path", "filePath": "file_path", "oldString": "old_string", "newString": "new_string",
+                 "replaceAll": "replace_all"}
+
+
+def oc_tool_name(name):
+    return OC_TOOL_NAMES.get((name or "").lower(), name or "tool")
+
+
+def oc_tool_input(name, inp, cwd):
+    """opencode's tool input in Claude Code's shape (Bash.command, Read/Write/Edit.file_path…)."""
+    if not isinstance(inp, dict):
+        return {}
+    out = {}
+    for k, v in inp.items():
+        out[OC_INPUT_KEYS.get(k, k)] = v
+    fp = out.get("file_path")
+    if isinstance(fp, str) and fp and not fp.startswith("/") and cwd:
+        out["file_path"] = os.path.normpath(os.path.join(cwd, fp))
+    if oc_tool_name(name) == "Bash" and "workdir" in out and out.get("workdir") == cwd:
+        out.pop("workdir")
+    return out
+
+
+def oc_model(m):
+    if not isinstance(m, dict) or not m.get("id"):
+        return None
+    s = "%s/%s" % (m.get("providerID") or "?", m["id"])
+    if m.get("variant") and m.get("variant") != "default":
+        s += ":" + m["variant"]
+    return s
+
+
+def oc_short(sid):
+    return sid[-8:]
+
+
+OC_POLL_TIMEOUT = 3  # per call while listing: a hung service must not stall watch (and Claude Code's sessions)
+
+
+def oc_pending(sid, cwd):
+    """The session's open permission request or form (question), as a SessionPending, or None."""
+    try:
+        perms = oc_call("GET", "/api/session/%s/permission" % sid, timeout=OC_POLL_TIMEOUT) or []
+    except Exception:  # noqa -- opencode trouble never breaks the listing
+        perms = []
+    for p in perms if isinstance(perms, list) else []:
+        if isinstance(p, dict) and p.get("id"):
+            return oc_permission_pending(p, cwd, sid)
+    try:
+        forms = oc_call("GET", "/api/session/%s/form" % sid, timeout=OC_POLL_TIMEOUT) or []
+    except Exception:  # noqa
+        forms = []
+    for f in forms if isinstance(forms, list) else []:
+        if isinstance(f, dict) and f.get("id"):
+            return oc_form_pending(f)
+    return None
+
+
+def oc_tool_call(sid, src):
+    """(name, input) of the tool call a permission request is for, read from its message; None when not found."""
+    if not sid or not src.get("messageID") or not src.get("id"):
+        return None
+    try:
+        msg = oc_call("GET", "/api/session/%s/message/%s" % (sid, src["messageID"]), timeout=OC_POLL_TIMEOUT)
+    except Exception:  # noqa
+        return None
+    for c in (msg or {}).get("content") or [] if isinstance(msg, dict) else []:
+        if isinstance(c, dict) and c.get("type") == "tool" and c.get("id") == src["id"]:
+            inp = (c.get("state") or {}).get("input") if isinstance(c.get("state"), dict) else None
+            if isinstance(inp, dict):
+                return c.get("name") or "", inp
+    return None
+
+
+def oc_permission_pending(p, cwd, sid=None):
+    action = p.get("action") or ""
+    res = [r for r in (p.get("resources") or []) if isinstance(r, str)]
+    tool = oc_tool_name(action)
+    meta = p.get("metadata") if isinstance(p.get("metadata"), dict) else {}
+    src = p.get("source") if isinstance(p.get("source"), dict) else {}
+    # The card shows what Allow approves: the whole tool call. The request's resources are its parts ("echo a &&
+    # echo b" asks for ["echo a", "echo b"]).
+    call = oc_tool_call(sid, src)
+    if call is not None:
+        tool = oc_tool_name(call[0]) if call[0] else tool
+        inp = oc_tool_input(call[0] or action, call[1], cwd)
+    elif tool == "Bash":
+        inp = {"command": " && ".join(res)}
+    elif tool in ("Read", "Write", "Edit", "MultiEdit"):
+        fp = res[0] if res else ""
+        inp = {"file_path": fp if fp.startswith("/") or not cwd else os.path.normpath(os.path.join(cwd, fp))}
+        for k in ("diff", "content"):
+            if isinstance(meta.get(k), str):
+                inp[k] = meta[k]
+    else:
+        inp = {"resources": res}
+        inp.update({k: v for k, v in meta.items() if isinstance(v, (str, int, float, bool))})
+    if isinstance(p.get("message"), str) and p.get("message"):
+        summary = p["message"]
+    elif call is not None or tool in ("Bash", "Read", "Write", "Edit", "MultiEdit"):
+        summary = permission_summary(tool, inp, cwd)  # the whole call, as the card and notification show it
+    else:
+        summary = "%s: %s" % (action, ", ".join(res)) if res else action
+    save = []
+    for pat in p.get("save") or []:
+        if isinstance(pat, str) and pat not in save:
+            save.append(pat)
+    if save:
+        # "Always" saves these patterns, not just this call.
+        summary += " · Always allows %s" % ", ".join(save)
+    return {"kind": "permission", "toolUseId": src.get("id") or p["id"], "toolName": tool,
+            "summary": one_line(summary, 400), "inputJson": json.dumps(inp, ensure_ascii=False),
+            "requestId": p["id"]}
+
+
+def oc_form_questions(f):
+    """A form's visible fields as AskUserQuestion questions, with the field each came from."""
+    qs, fields = [], []
+    for fld in f.get("fields") or []:
+        if not isinstance(fld, dict) or fld.get("hidden") or not fld.get("key"):
+            continue
+        typ = fld.get("type")
+        opts = [o for o in (fld.get("options") or []) if isinstance(o, dict)]
+        if typ == "boolean" and not opts:
+            opts = [{"value": True, "label": "Yes"}, {"value": False, "label": "No"}]
+        q = {"question": fld.get("description") or fld.get("title") or fld["key"],
+             "header": one_line(fld.get("title") or "", 40),
+             "options": [{"label": str(o.get("label") if o.get("label") is not None else o.get("value")),
+                          "description": o.get("description") or ""} for o in opts],
+             "multiSelect": typ == "multiselect"}
+        qs.append(q)
+        fields.append((fld, opts))
+    return qs, fields
+
+
+def oc_form_pending(f):
+    qs, _fields = oc_form_questions(f)
+    meta = f.get("metadata") if isinstance(f.get("metadata"), dict) else {}
+    tool = meta.get("tool") if isinstance(meta.get("tool"), dict) else {}
+    return {"kind": "question", "toolUseId": tool.get("id") or f["id"], "toolName": "AskUserQuestion",
+            "summary": one_line(qs[0]["question"] if qs else (f.get("title") or "opencode asks"), 240),
+            "inputJson": json.dumps({"questions": qs}, ensure_ascii=False), "formId": f["id"]}
+
+
+def oc_make_session(info, active=None, with_pending=True):
+    sid = info.get("id") or ""
+    cwd = (info.get("location") or {}).get("directory") or ""
+    t = info.get("time") or {}
+    running = isinstance(active, dict)
+    pending = oc_pending(sid, cwd) if running and with_pending else None
+    if pending:
+        state = "needs_you"
+    elif running:
+        state = "working"
+    elif info.get("outcome") == "failed":
+        state = "failed"
+    else:
+        state = "idle"
+    tok = info.get("tokens") if isinstance(info.get("tokens"), dict) else {}
+    tokens = sum(v for v in (tok.get("input"), tok.get("output"), tok.get("reasoning")) if isinstance(v, int)) or None
+    pend_out = None
+    if pending:
+        pend_out = dict((k, v) for k, v in pending.items() if k not in ("requestId", "formId"))
+    return {
+        "sessionId": sid,
+        "short": oc_short(sid),
+        "backend": OC_BACKEND,
+        "cwd": cwd,
+        "name": one_line(info.get("title") or "", 160),
+        "intent": None,
+        "state": state,
+        "waitingFor": (pend_out or {}).get("summary") if pending else None,
+        "handoff": False,
+        "pending": pend_out,
+        # The service keeps every session ready: a message never has to wake one.
+        "process": "live",
+        "heldBy": "daemon",
+        "startedAt": int(t.get("created") or 0),
+        "updatedAt": int(max(t.get("updated") or 0, t.get("busy") or 0, t.get("idle") or 0) or t.get("created") or 0),
+        "lastText": None,
+        "tokens": tokens,
+        "model": oc_model(info.get("model")),
+        "permissionMode": None,
+        "inFlight": {"tasks": 0, "queued": 0, "kinds": []},
+        "children": [],
+        "gitBranch": None,
+    }
+
+
+def oc_active():
+    try:
+        a = oc_call("GET", "/api/session/active", timeout=OC_POLL_TIMEOUT)
+    except Exception:  # noqa
+        return {}
+    return a if isinstance(a, dict) else {}
+
+
+def oc_sessions(want_cwd=None, limit=SESSIONS_LIMIT, before=None, strict=False):
+    """opencode's top-level, unarchived sessions as Session objects, newest first ([] when opencode is absent).
+    strict: a service that is there but failed to answer raises OcUnavailable instead (watch keeps its last list)."""
+    try:
+        if oc_endpoint() is None:
+            return []
+        params = {"parentID": "null", "archived": "false", "limit": str(max(1, min(limit, 500))), "order": "desc"}
+        with oc_open("GET", "/api/session", params, timeout=OC_POLL_TIMEOUT) as r:
+            o = json.loads(r.read().decode("utf-8", "replace") or "{}")
+        infos = o.get("data") if isinstance(o, dict) else None
+    except Exception as e:  # noqa -- a timeout or reset mid-read is an OSError: opencode trouble lists nothing
+        if strict and oc_endpoint() is not None:
+            raise OcUnavailable("opencode did not answer (%s)." % e)
+        return []
+    if not isinstance(infos, list):
+        return []
+    active = oc_active()
+    want = os.path.abspath(os.path.expanduser(want_cwd)) if want_cwd else None
+    out = []
+    for info in infos:
+        if not isinstance(info, dict) or not info.get("id") or info.get("parentID"):
+            continue
+        try:
+            s = oc_make_session(info, active.get(info["id"]))
+        except Exception:  # noqa
+            continue
+        if want and not (s["cwd"] == want or s["cwd"].startswith(want.rstrip("/") + "/")):
+            continue
+        if before and s["updatedAt"] >= before:
+            continue
+        out.append(s)
+    return out
+
+
+def merge_sessions(claude, oc, limit):
+    if not oc:
+        return claude
+    both = list(claude) + list(oc)
+    both.sort(key=lambda s: s.get("updatedAt") or 0, reverse=True)
+    return both[:limit]
+
+
+def oc_info(sid):
+    info = oc_call("GET", "/api/session/%s" % sid)
+    if not isinstance(info, dict) or not info.get("id"):
+        raise coded_error("No session %s on this machine." % sid, "ENOSESSION")
+    return info
+
+
+def oc_session_now(sid):
+    return oc_make_session(oc_info(sid), oc_active().get(sid))
+
+
+# ── transcript lines ──
+
+def oc_iso(ms):
+    if not ms:
+        return None
+    t = time.gmtime(ms / 1000.0)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", t) + ".%03dZ" % (int(ms) % 1000)
+
+
+def oc_tool_text(state):
+    parts = []
+    for c in (state or {}).get("content") or []:
+        if isinstance(c, dict) and isinstance(c.get("text"), str):
+            parts.append(c["text"])
+    err = (state or {}).get("error")
+    if not parts and isinstance(err, str):
+        parts.append(err)
+    elif not parts and isinstance(err, dict):
+        typ = err.get("type") or ""
+        msg = err.get("message") if isinstance(err.get("message"), str) else ""
+        if typ == "permission.rejected":
+            # Worded like Claude Code's denial, so the app marks the call denied (and shows the reason).
+            parts.append("The user doesn't want to proceed with this tool use." + (" " + msg if msg else ""))
+        elif "interrupt" in typ or "abort" in typ:
+            parts.append("[Request interrupted by user]")
+        else:
+            parts.append(msg or typ or "failed")
+    if not parts and isinstance((state or {}).get("output"), str):
+        parts.append(state["output"])
+    return "\n".join(parts)
+
+
+def oc_lines(msg, sid, cwd):
+    """Claude Code transcript lines for one opencode message, each with a stable uuid (a message's blocks and a
+    tool's result are separate lines). A block still being written (the message's last, before it completes) is
+    left out: it comes as a draft, and as a line once it is done."""
+    typ = msg.get("type")
+    mid = msg.get("id") or ""
+    t = msg.get("time") or {}
+    base = {"sessionId": sid, "cwd": cwd, "timestamp": oc_iso(t.get("created")), "isSidechain": False}
+    out = []
+    if typ == "user":
+        text = msg.get("text") if isinstance(msg.get("text"), str) else ""
+        for f in msg.get("files") or []:
+            if isinstance(f, dict):
+                src = f.get("source") if isinstance(f.get("source"), dict) else {}
+                u = src.get("uri") or f.get("uri") or f.get("url") or ""
+                p = u[7:] if u.startswith("file://") else (f.get("name") or u)
+                if p:
+                    text += ("\n" if text else "") + p
+        out.append(dict(base, type="user", uuid=mid, message={"role": "user", "content": text}))
+    elif typ == "assistant":
+        done = bool(t.get("completed"))
+        content = [c for c in (msg.get("content") or []) if isinstance(c, dict)]
+        model = oc_model(msg.get("model"))
+        for i, c in enumerate(content):
+            last = i == len(content) - 1
+            ct = c.get("type")
+            if ct in ("text", "reasoning"):
+                if not done and last and not (c.get("time") or {}).get("completed"):
+                    continue
+                text = c.get("text") or ""
+                if not text.strip():
+                    continue
+                block = {"type": "text", "text": text} if ct == "text" else {"type": "thinking", "thinking": text}
+                out.append(dict(base, type="assistant", uuid="%s#%d" % (mid, i),
+                                message={"id": mid, "role": "assistant", "model": model, "content": [block]}))
+            elif ct == "tool":
+                st = c.get("state") if isinstance(c.get("state"), dict) else {}
+                status = st.get("status")
+                if status in (None, "streaming", "pending") and not isinstance(st.get("input"), dict):
+                    continue
+                tid = c.get("id") or "%s#%d" % (mid, i)
+                name = c.get("name") or ""
+                out.append(dict(base, type="assistant", uuid="%s#%d" % (mid, i),
+                                message={"id": mid, "role": "assistant", "model": model, "content": [{
+                                    "type": "tool_use", "id": tid, "name": oc_tool_name(name),
+                                    "input": oc_tool_input(name, st.get("input"), cwd)}]}))
+                if status in ("completed", "error", "failed"):
+                    text = oc_tool_text(st)
+                    err = status != "completed"
+                    if (st.get("metadata") or {}).get("exit") not in (None, 0) and oc_tool_name(name) == "Bash":
+                        err = True
+                    out.append(dict(base, type="user", uuid=tid + ":result", timestamp=oc_iso(
+                        (c.get("time") or {}).get("completed") or t.get("created")),
+                        message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid,
+                                                              "content": text, "is_error": err}]}))
+        if done and msg.get("finish") == "error" and isinstance(msg.get("error"), (str, dict)):
+            e = msg["error"]
+            out.append(dict(base, type="system", uuid=mid + ":error", subtype="api_error", level="error",
+                            content=e if isinstance(e, str) else (e.get("message") or json.dumps(e))))
+    elif typ == "idle":
+        if msg.get("outcome") == "interrupted":
+            out.append(dict(base, type="user", uuid=mid,
+                            message={"role": "user", "content": "[Request interrupted by user]"}))
+        elif msg.get("outcome") == "failed":
+            err = msg.get("error")
+            text = err if isinstance(err, str) else ((err or {}).get("message") if isinstance(err, dict) else None)
+            out.append(dict(base, type="assistant", uuid=mid, message={
+                "id": mid, "role": "assistant", "model": None,
+                "content": [{"type": "text", "text": "opencode: the turn failed" + (": " + text if text else ".")}]}))
+    elif typ == "compaction":
+        if (msg.get("status") or "completed") == "completed":
+            out.append(dict(base, type="system", uuid=mid, subtype="compact_boundary"))
+    elif typ == "shell":
+        cmd = msg.get("command")
+        if not isinstance(cmd, str) and isinstance(msg.get("input"), dict):
+            cmd = msg["input"].get("command")
+        if isinstance(cmd, str) and cmd:
+            out.append(dict(base, type="assistant", uuid=mid, message={
+                "id": mid, "role": "assistant", "model": None,
+                "content": [{"type": "tool_use", "id": mid, "name": "Bash", "input": {"command": cmd}}]}))
+            outp = msg.get("output")
+            if isinstance(outp, str):
+                out.append(dict(base, type="user", uuid=mid + ":result", message={
+                    "role": "user", "content": [{"type": "tool_result", "tool_use_id": mid, "content": outp}]}))
+    return out
+
+
+def oc_capped_lines(msg, sid, cwd):
+    """oc_lines with long strings (tool output, file contents) cut, as Claude Code's transcript lines are."""
+    return [cap_strings(l) for l in oc_lines(msg, sid, cwd)]
+
+
+def oc_messages(sid, newest=None):
+    """The session's messages, oldest first (newest: only the newest N)."""
+    if newest:
+        with oc_open("GET", "/api/session/%s/message" % sid, {"limit": str(newest), "order": "desc"}) as r:
+            o = json.loads(r.read().decode("utf-8", "replace") or "{}")
+        data = o.get("data") if isinstance(o, dict) and isinstance(o.get("data"), list) else []
+        return list(reversed(data))
+    return oc_page("/api/session/%s/message" % sid, {"order": "asc", "limit": "200"})
+
+
+class OcEvents(object):
+    """opencode's event stream (server-sent events), read on a thread into a queue. ok is False once it broke."""
+
+    def __init__(self):
+        import threading
+        try:
+            import queue
+        except ImportError:  # pragma: no cover
+            import Queue as queue
+        self.q = queue.Queue()
+        self.empty = queue.Empty
+        self.ok = True
+        self.resp = oc_open("GET", "/api/event", timeout=60)
+        th = threading.Thread(target=self.read)
+        th.daemon = True
+        th.start()
+
+    def read(self):
+        try:
+            while True:
+                raw = self.resp.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                try:
+                    ev = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    self.q.put(ev)
+        except Exception:  # noqa -- a broken stream is reported through ok
+            pass
+        self.ok = False
+        self.q.put(None)
+
+    def get(self, timeout):
+        try:
+            return self.q.get(timeout=timeout)
+        except self.empty:
+            return False
+
+    def close(self):
+        try:
+            self.resp.close()
+        except Exception:  # noqa
+            pass
+
+
+def oc_event_session(ev):
+    d = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+    if isinstance(d.get("sessionID"), str):
+        return d["sessionID"]
+    for k in ("form", "permission", "info", "session"):
+        v = d.get(k)
+        if isinstance(v, dict) and isinstance(v.get("sessionID") or v.get("id"), str):
+            return v.get("sessionID") or v.get("id")
+    return None
+
+
+class OcFollower(object):
+    """`follow ses_…`: every message as transcript lines, caughtUp, then live lines, drafts, status and state from
+    opencode's event stream. Offsets count lines; a resumed follow sends everything again (the app skips uuids it
+    has), so a message that was still being written never leaves a gap."""
+
+    def __init__(self, sid, from_offset=0):
+        self.sid = sid
+        self.gone = ReaderGone()
+        self.seen = set()
+        self.n = 0
+        self.info = oc_info(sid)
+        self.cwd = (self.info.get("location") or {}).get("directory") or ""
+        self.title = None
+        self.draft = {}  # (messageID, ordinal) -> text
+        self.draft_key = None
+        self.draft_sent = 0.0
+        self.has_draft = False
+        self.session_json = None
+        self.state_due = 0.0
+        self.sync_due = None
+        self.status = None
+        self.retrying = False
+
+    def write(self, obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    def flush(self):
+        sys.stdout.flush()
+
+    def emit_lines(self, msgs):
+        wrote = False
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            for line in oc_capped_lines(m, self.sid, self.cwd):
+                u = line.get("uuid")
+                if u in self.seen:
+                    continue
+                self.seen.add(u)
+                self.n += 1
+                self.write({"e": "line", "line": line, "offset": self.n})
+                wrote = True
+                if line.get("type") == "assistant" and self.has_draft:
+                    blk = ((line.get("message") or {}).get("content") or [{}])[0]
+                    if blk.get("type") == "text":
+                        self.write({"e": "draftClear"})  # the text has landed as a line
+                        self.has_draft = False
+        return wrote
+
+    def emit_title(self, info):
+        title = (info or {}).get("title")
+        if isinstance(title, str) and title and title != self.title:
+            self.title = title
+            self.write({"e": "line", "line": {"type": "ai-title", "aiTitle": title, "sessionId": self.sid}})
+
+    def emit_state(self, force=False):
+        try:
+            info = oc_info(self.sid)
+        except OcUnavailable:
+            return
+        self.emit_title(info)
+        s = json.dumps(oc_make_session(info, oc_active().get(self.sid)), ensure_ascii=False, separators=(",", ":"))
+        if force or s != self.session_json:
+            self.session_json = s
+            sys.stdout.write('{"e":"state","session":%s}\n' % s)
+
+    def show_retry(self, msgs):
+        """A turn that keeps retrying (provider down, rate limit) says so in the status line."""
+        last = msgs[-1] if msgs else None
+        retry = last.get("retry") if isinstance(last, dict) and last.get("type") == "assistant" and \
+            not (last.get("time") or {}).get("completed") else None
+        if isinstance(retry, dict):
+            err = retry.get("error") if isinstance(retry.get("error"), dict) else {}
+            why = one_line(err.get("message") or err.get("type") or "", 120)
+            self.set_status("Retrying%s (attempt %s)" % (" — " + why if why else "", retry.get("attempt") or "?"))
+            self.retrying = True
+        elif self.retrying:
+            self.retrying = False
+            self.set_status("Working…" if self.sid in oc_active() else None)
+
+    def sync(self, full=False):
+        try:
+            msgs = oc_messages(self.sid) if full else oc_messages(self.sid, newest=40)
+            if not full and len(msgs) >= 40 and \
+                    any(l.get("uuid") not in self.seen for l in oc_lines(msgs[0], self.sid, self.cwd)):
+                msgs = oc_messages(self.sid)  # more is new than the newest 40: read them all
+        except OcUnavailable:
+            return
+        self.emit_lines(msgs)
+        self.show_retry(msgs)
+
+    def set_status(self, verb):
+        if verb != self.status:
+            self.status = verb
+            self.write({"e": "status", "verb": verb} if verb else {"e": "status"})
+
+    def on_event(self, ev):
+        typ = ev.get("type") or ""
+        d = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        now = time.time()
+        if typ == "session.text.delta":
+            key = (d.get("assistantMessageID"), d.get("ordinal"))
+            self.draft[key] = self.draft.get(key, "") + (d.get("delta") or "")
+            self.draft_key = key
+            self.set_status("Writing…")
+            if now - self.draft_sent >= 0.15:
+                self.send_draft()
+            return
+        if typ == "session.reasoning.delta":
+            self.set_status("Thinking…")
+            return
+        if typ in ("session.tool.input.started", "session.tool.called"):
+            self.set_status("Running a tool…")
+        if typ == "session.execution.started":
+            self.set_status("Working…")
+        if typ in ("session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"):
+            self.set_status(None)
+            self.sync()  # the turn's last lines first, then the draft goes
+            if self.has_draft:
+                self.write({"e": "draftClear"})
+                self.has_draft = False
+            self.draft.clear()
+            self.draft_key = None
+        if typ in ("session.text.ended", "session.reasoning.ended", "session.tool.called", "session.tool.success",
+                   "session.tool.failed", "session.step.ended", "session.inbox.delivered", "session.shell.ended",
+                   "session.compaction.ended", "session.execution.succeeded", "session.execution.failed",
+                   "session.execution.interrupted", "session.synthetic", "session.retry.scheduled",
+                   "session.step.failed"):
+            self.sync_due = now  # read the messages back now
+        if typ.startswith("permission.") or typ.startswith("form.") or typ.startswith("session.execution.") or \
+                typ in ("session.renamed", "session.model.selected", "session.usage.updated"):
+            self.state_due = now
+
+    def send_draft(self):
+        if self.draft_key is None:
+            return
+        text = self.draft.get(self.draft_key, "")
+        if text.strip():
+            self.write({"e": "draft", "text": text})
+            self.has_draft = True
+        self.draft_sent = time.time()
+
+    def run(self):
+        events = None
+        try:
+            events = OcEvents()  # before the history: nothing that happens meanwhile is missed
+        except HelperError:
+            events = None
+        self.sync(full=True)
+        self.emit_title(self.info)
+        self.emit_state(force=True)
+        self.write({"e": "caughtUp", "offset": self.n})
+        self.flush()
+        next_poll = time.time() + 5
+        while True:
+            if events is None or not events.ok:
+                if events is not None:
+                    events.close()
+                try:
+                    events = OcEvents()
+                    self.sync(full=True)
+                    self.state_due = time.time()
+                except HelperError:
+                    events = None
+                    if self.gone.wait(2.0):
+                        return
+                    continue
+            ev = events.get(0.25)
+            while ev:
+                if oc_event_session(ev) == self.sid:
+                    self.on_event(ev)
+                ev = events.get(0)
+            now = time.time()
+            if self.draft_key is not None and now - self.draft_sent >= 0.15 and self.status == "Writing…":
+                self.send_draft()
+            if self.sync_due is not None and now >= self.sync_due:
+                self.sync_due = None
+                self.sync()
+            if self.state_due and now >= self.state_due:
+                self.state_due = 0.0
+                self.emit_state()
+            if now >= next_poll:
+                next_poll = now + 5
+                self.emit_state()
+            self.flush()
+            if self.gone.wait(0):
+                if events is not None:
+                    events.close()
+                return
+
+
+# ── commands ──
+
+def oc_send_text(sid, text, images=None, cwd=None):
+    """Sends a message, or runs one of opencode's commands when text is "/name args"."""
+    files = [{"uri": "file://" + p} for p in (images or []) if isinstance(p, str) and p.startswith("/")]
+    m = re.match(r"^/([\w:.-]+)(?:\s+([\s\S]*))?$", text.strip()) if text else None
+    if m:
+        try:
+            cmds = oc_call("GET", "/api/command", {"location": {"directory": cwd}} if cwd else None) or []
+        except HelperError:
+            cmds = []
+        names = set(c.get("name") for c in cmds if isinstance(c, dict))
+        if m.group(1) in names:
+            body = {"name": m.group(1), "text": m.group(2) or ""}
+            if files:
+                body["files"] = files
+            oc_call("POST", "/api/session/%s/command" % sid, body=body, timeout=30)
+            return
+    body = {"text": text}
+    if files:
+        body["files"] = files
+    oc_call("POST", "/api/session/%s/prompt" % sid, body=body, timeout=30)
+
+
+OC_MODEL_RE = re.compile(r"^[\w.@-]+/[\w./@:-]+$")
+
+
+def oc_model_ref(v):
+    """"provider/model[:variant]" -> Model.Ref."""
+    if not isinstance(v, str) or not v.strip() or v == "default":
+        return None
+    v = v.strip()
+    if not OC_MODEL_RE.match(v):
+        raise HelperError("Not an opencode model: %s (use provider/model)." % one_line(v, 80))
+    prov, rest = v.split("/", 1)
+    variant = None
+    if ":" in rest:
+        rest, variant = rest.rsplit(":", 1)
+    ref = {"providerID": prov, "id": rest}
+    if variant:
+        ref["variant"] = variant
+    return ref
+
+
+def oc_new(req):
+    cwd = os.path.abspath(os.path.expanduser(req.get("cwd") or HOME))
+    if not os.path.isdir(cwd):
+        raise HelperError("The folder %s does not exist." % cwd)
+    prompt = req.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise HelperError("A new session needs a first message.")
+    body = {"location": {"directory": cwd}}
+    model = oc_model_ref(req.get("model"))
+    if model:
+        body["model"] = model
+    mode = req.get("permissionMode")
+    if mode == "bypassPermissions":
+        body["permissions"] = [{"action": "*", "resource": "*", "effect": "allow"}]
+    elif mode == "plan":
+        body["agent"] = "plan"
+    if isinstance(req.get("name"), str) and req["name"].strip():
+        body["title"] = one_line(req["name"], 160)
+    info = oc_call("POST", "/api/session", body=body, timeout=30)
+    if not isinstance(info, dict) or not info.get("id"):
+        raise coded_error("opencode did not create the session.", "EDAEMON")
+    oc_send_text(info["id"], prompt, req.get("images"), cwd)
+    try:
+        return oc_session_now(info["id"])
+    except HelperError:
+        return oc_make_session(info, {"type": "running"}, with_pending=False)
+
+
+def oc_require(sid):
+    if not is_oc_session(sid):
+        raise coded_error("Invalid session id.", "ENOSESSION")
+    return sid
+
+
+def oc_answer(sid, req):
+    info = oc_info(sid)
+    cwd = (info.get("location") or {}).get("directory") or ""
+    perms = oc_call("GET", "/api/session/%s/permission" % sid) or []
+    perm = None
+    for p in perms if isinstance(perms, list) else []:
+        if isinstance(p, dict) and p.get("id"):
+            perm = oc_permission_pending(p, cwd, sid)
+            break
+    want = req.get("toolUseId")
+    if perm is None or (want and want != perm["toolUseId"]):
+        raise coded_error("That prompt is no longer open.", "ESTALE")
+    decision = {"allow": "once", "allow_always": "always", "deny": "reject"}.get(req.get("decision"))
+    if decision is None:
+        raise HelperError("decision must be allow, allow_always or deny.")
+    body = {"decision": decision}
+    if decision == "reject" and isinstance(req.get("message"), str) and req["message"].strip():
+        body["message"] = req["message"].strip()
+    oc_call("POST", "/api/session/%s/permission/%s/reply" % (sid, perm["requestId"]), body=body)
+    return oc_session_now(sid)
+
+
+def oc_field_value(fld, opts, choice_idx, other):
+    typ = fld.get("type")
+    vals = [opts[i].get("value") for i in choice_idx if isinstance(i, int) and 0 <= i < len(opts)]
+    if typ == "multiselect":
+        out = [str(v) for v in vals]
+        if other:
+            out.append(other)
+        return out
+    if other:
+        if typ in ("number", "integer"):
+            try:
+                return int(other) if typ == "integer" else float(other)
+            except ValueError:
+                raise HelperError("%s needs a number." % (fld.get("title") or fld.get("key")))
+        if typ == "boolean":
+            return other.strip().lower() in ("y", "yes", "true", "1")
+        return other
+    if vals:
+        return vals[0]
+    return None
+
+
+def oc_ask(sid, req):
+    forms = oc_call("GET", "/api/session/%s/form" % sid) or []
+    form = next((f for f in forms if isinstance(f, dict) and f.get("id")), None) if isinstance(forms, list) else None
+    if form is None:
+        raise coded_error("That question is no longer open.", "ESTALE")
+    answers = req.get("answers")
+    if not isinstance(answers, list):
+        raise HelperError("answers must be a list.")
+    _qs, fields = oc_form_questions(form)
+    answer = {}
+    for i, (fld, opts) in enumerate(fields):
+        a = answers[i] if i < len(answers) and isinstance(answers[i], dict) else {}
+        other = a.get("other") if isinstance(a.get("other"), str) and a.get("other").strip() else None
+        choices = a.get("choices") if isinstance(a.get("choices"), list) else []
+        v = oc_field_value(fld, opts, choices, other)
+        if v is not None and v != []:
+            answer[fld["key"]] = v
+    oc_call("POST", "/api/session/%s/form/%s/reply" % (sid, form["id"]), body={"answer": answer})
+    return oc_session_now(sid)
+
+
+def oc_interrupt(sid):
+    oc_call("POST", "/api/session/%s/interrupt" % sid, body={})
+    return oc_session_now(sid)
+
+
+def oc_models():
+    data = oc_call("GET", "/api/model", timeout=15) or []
+    try:
+        default = oc_call("GET", "/api/model/default", timeout=5)
+    except HelperError:
+        default = None
+    out = []
+    dkey = None
+    if isinstance(default, dict) and default.get("id"):
+        dkey = "%s/%s" % (default.get("providerID"), default.get("id"))
+    for m in data if isinstance(data, list) else []:
+        if not isinstance(m, dict) or not m.get("id") or m.get("enabled") is False:
+            continue
+        value = "%s/%s" % (m.get("providerID"), m.get("id"))
+        out.append({"value": value, "displayName": m.get("name") or m["id"],
+                    "description": ("Default · " if value == dkey else "") + (m.get("providerID") or "")})
+    out.sort(key=lambda o: (o["value"] != dkey,))
+    return out
+
+
+def oc_commands(cwd):
+    data = oc_call("GET", "/api/command", {"location": {"directory": cwd}} if cwd else None) or []
+    return [{"name": c["name"], "description": c.get("description") or "", "argumentHint": None}
+            for c in data if isinstance(c, dict) and c.get("name")]
+
+
+def oc_unsupported(what):
+    raise coded_error("%s is not available for opencode sessions." % what, "EINVAL")
+
+
+def oc_command(cmd, sid, opts):
+    """Runs one per-session command for an opencode session."""
+    oc_require(sid)
+    if cmd == "follow":
+        try:
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        except (AttributeError, ValueError):
+            pass
+        if opts.get("agent"):
+            oc_unsupported("Following a subagent")
+        OcFollower(sid, int_opt(opts, "from", 0)).run()
+    elif cmd == "send":
+        req = read_request()
+        text = req.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise HelperError("Nothing to send.")
+        info = oc_info(sid)
+        oc_send_text(sid, text, req.get("images"), (info.get("location") or {}).get("directory"))
+        emit({"ok": True, "woke": False})
+    elif cmd == "answer":
+        emit(oc_answer(sid, read_request()))
+    elif cmd == "ask":
+        emit(oc_ask(sid, read_request()))
+    elif cmd == "interrupt":
+        emit(oc_interrupt(sid))
+    elif cmd == "stop":
+        if sid in oc_active():
+            oc_call("POST", "/api/session/%s/interrupt" % sid, body={})
+        emit({"ok": True})
+    elif cmd == "rm":
+        # Archived, not deleted: like Claude Code's rm, the conversation itself is kept (opencode can restore it).
+        oc_call("PATCH", "/api/session/%s" % sid, body={"archived": True})
+        emit({"ok": True})
+    elif cmd == "transcript":
+        for m in oc_messages(sid):
+            for line in oc_capped_lines(m, sid, ""):
+                emit(line)
+    elif cmd == "key":
+        oc_unsupported("Typing keys")
+    elif cmd == "btw":
+        oc_unsupported("/btw")
+    elif cmd == "rewind":
+        oc_unsupported("Editing a sent message")
+    else:
+        raise HelperError("Unknown command: %s" % cmd)
+
+
 def parse_args(argv):
     opts = {}
     pos = []
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--claude", "--cwd", "--limit", "--before", "--agent", "--from") and i + 1 < len(argv):
+        if a in ("--claude", "--cwd", "--limit", "--before", "--agent", "--from", "--backend") and i + 1 < len(argv):
             opts[a[2:]] = argv[i + 1]
             i += 2
             continue
@@ -6399,7 +7470,9 @@ def main(argv):
             raise HelperError("%s needs an argument." % cmd)
         return arg
 
-    if cmd == "version":
+    if cmd in OC_SESSION_COMMANDS and arg and is_oc_session(arg):
+        oc_command(cmd, arg, opts)
+    elif cmd == "version":
         emit({"version": HELPER_VERSION})
     elif cmd == "probe":
         cmd_probe(opts)

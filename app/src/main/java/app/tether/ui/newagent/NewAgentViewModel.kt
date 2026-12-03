@@ -11,6 +11,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.tether.AppContainer
+import app.tether.core.Backends
 import app.tether.core.ModelOption
 import app.tether.core.Connection
 import app.tether.core.ImageAttachment
@@ -61,9 +62,17 @@ data class NewAgentUiState(
     val error: String? = null,
     /** Claude Code does not trust this folder yet (`EUNTRUSTED`): ask before marking it trusted. */
     val trustPrompt: String? = null,
+    /** The agent to start: null = Claude Code, [Backends.OPENCODE] = opencode. */
+    val backend: String? = null,
 ) {
     val connection: Connection? get() = connections.firstOrNull { it.id == connectionId }
+    val opencode: Boolean get() = backend == Backends.OPENCODE
+    /** The machine had opencode's service running when last probed: offer the agent choice. */
+    val offersOpencode: Boolean get() = connection?.lastOpencodeVersion != null || opencode
 }
+
+/** The permission modes an opencode session can start in (it has no accept-edits or auto mode). */
+val OpencodeModes = listOf(PermissionMode.DEFAULT, PermissionMode.PLAN, PermissionMode.BYPASS)
 
 sealed interface NewAgentEvent {
     data class Started(val ref: SessionRef) : NewAgentEvent
@@ -83,6 +92,7 @@ private data class Form(
     val starting: Boolean = false,
     val error: String? = null,
     val trustPrompt: String? = null,
+    val backend: String? = null,
 )
 
 /**
@@ -96,15 +106,20 @@ internal fun newSessionRequest(
     mode: PermissionMode,
     trust: Boolean,
     showFiles: Boolean = false,
-): NewSessionRequest =
-    NewSessionRequest(
+    backend: String? = null,
+): NewSessionRequest {
+    val opencode = backend == Backends.OPENCODE
+    return NewSessionRequest(
         cwd = cwd,
         prompt = prompt.trim(),
         model = model.trim().takeIf { it.isNotEmpty() && it != "default" },
         permissionMode = mode.cli.takeIf { it != PermissionMode.DEFAULT.cli },
-        trust = trust,
-        showFiles = showFiles,
+        // Folder trust and the show-files prompt are Claude Code's own.
+        trust = trust && !opencode,
+        showFiles = showFiles && !opencode,
+        backend = backend.takeIf { opencode },
     )
+}
 
 class NewAgentViewModel(
     private val container: AppContainer,
@@ -138,16 +153,22 @@ class NewAgentViewModel(
             starting = f.starting,
             error = f.error,
             trustPrompt = f.trustPrompt,
+            backend = f.backend,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), NewAgentUiState(connections = container.connections.connections.value))
 
     val commands: StateFlow<List<SlashCommand>> = viewModelScope.slashCommandsFor(
         container.sessions,
         form.map { f -> f.cwd?.let { cwd -> f.connectionId?.let { it to cwd } } },
+        form.map { it.backend },
     )
 
-    /** Claude Code's /model choices on the chosen machine; empty until known (the step shows [FallbackModels]). */
-    val models: StateFlow<List<ModelOption>> = viewModelScope.modelsFor(container.sessions, form.map { it.connectionId })
+    /**
+     * The model choices of the chosen machine and agent: Claude Code's /model list (empty until known, the step then
+     * shows [FallbackModels]), or opencode's models.
+     */
+    val models: StateFlow<List<ModelOption>> =
+        viewModelScope.modelsFor(container.sessions, form.map { it.connectionId }, form.map { it.backend })
 
     init {
         val settings = container.settings.settings.value
@@ -187,12 +208,18 @@ class NewAgentViewModel(
             else -> NewAgentPrefs.folder(ctx, id) ?: conn?.defaultCwd
         }
         form.update {
+            // opencode only where it runs; its model ids mean nothing to another machine's opencode or Claude Code.
+            val keepOpencode = it.backend == Backends.OPENCODE && it.connectionId == id
             it.copy(
                 connectionId = id,
                 cwd = explicit,
                 cwdSuggested = false,
                 projects = Loadable.Loading,
                 error = null,
+                backend = if (keepOpencode) it.backend else null,
+                model = if (it.backend == Backends.OPENCODE && !keepOpencode) {
+                    NewAgentPrefs.model(ctx, container.settings.settings.value.defaultModel)
+                } else it.model,
             )
         }
         loadProjects(id)
@@ -239,6 +266,16 @@ class NewAgentViewModel(
     // ───────────── Options ─────────────
 
     fun selectModel(value: String) = form.update { it.copy(model = value) }
+
+    /** Claude Code (null) or opencode: the model goes back to the agent's default, the mode to one it has. */
+    fun selectBackend(backend: String?) = form.update { f ->
+        val b = backend.takeIf { it == Backends.OPENCODE }
+        if (b == f.backend) f
+        else if (b == null) {
+            val settings = container.settings.settings.value
+            f.copy(backend = null, model = NewAgentPrefs.model(ctx, settings.defaultModel), error = null)
+        } else f.copy(backend = b, model = "default", mode = f.mode.takeIf { it in OpencodeModes } ?: PermissionMode.DEFAULT, error = null)
+    }
 
     fun selectMode(mode: PermissionMode) = form.update { it.copy(mode = mode) }
 
@@ -312,7 +349,7 @@ class NewAgentViewModel(
         s.connectionId == null -> "Choose a machine"
         s.cwd == null -> if (s.resolvingCwd) "Finding a folder…" else "Choose a folder"
         s.processingImages > 0 -> "Preparing images…"
-        prompt.text.isBlank() -> "Tell Claude what to do"
+        prompt.text.isBlank() -> if (s.opencode) "Tell opencode what to do" else "Tell Claude what to do"
         else -> null
     }
 
@@ -320,7 +357,7 @@ class NewAgentViewModel(
     private fun startSession(s: NewAgentUiState, trust: Boolean) {
         val conn = s.connectionId ?: return
         val cwd = s.cwd ?: return
-        val request = newSessionRequest(cwd, prompt.text, s.model, s.mode, trust, container.settings.settings.value.claudeShowsFiles)
+        val request = newSessionRequest(cwd, prompt.text, s.model, s.mode, trust, container.settings.settings.value.claudeShowsFiles, s.backend)
         form.update { it.copy(starting = true, error = null, trustPrompt = null) }
         viewModelScope.launch {
             attempt { container.sessions.new(conn, request, s.images.map { it.attachment }) }
@@ -328,7 +365,10 @@ class NewAgentViewModel(
                     when (res) {
                         is NewSessionResult.Started -> {
                             val settings = container.settings.settings.value
-                            NewAgentPrefs.rememberChoices(ctx, conn, cwd, s.model, s.mode.cli, settings.defaultModel, settings.defaultPermissionMode)
+                            // opencode's model ids mean nothing to Claude Code: only its own choices are remembered.
+                            if (!s.opencode) {
+                                NewAgentPrefs.rememberChoices(ctx, conn, cwd, s.model, s.mode.cli, settings.defaultModel, settings.defaultPermissionMode)
+                            }
                             events.trySend(NewAgentEvent.Started(SessionRef(conn, res.session.sessionId)))
                         }
                         is NewSessionResult.Untrusted -> form.update { it.copy(starting = false, trustPrompt = res.cwd) }

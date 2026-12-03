@@ -31,6 +31,8 @@ data class Connection(
     val lastHostname: String? = null,
     /** Claude subscription name ("Claude Team"…) from the last probe; null = API-key billing / unknown. */
     val lastPlan: String? = null,
+    /** opencode's version when its background service ran at the last probe; null = no opencode seen. */
+    val lastOpencodeVersion: String? = null,
 )
 
 @Serializable
@@ -110,6 +112,8 @@ data class ProbeResult(
     val problem: String? = null,
     /** Claude subscription name, or null when Claude Code bills an API key. */
     val plan: String? = null,
+    /** opencode's version when its background service runs on the machine, else null. */
+    val opencodeVersion: String? = null,
 )
 
 // ───────────────────────────── Claude sessions / projects on a machine ─────────────────────────────

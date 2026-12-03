@@ -3,6 +3,7 @@ package app.tether.ui.home
 import app.tether.core.Holder
 import app.tether.core.PermissionMode
 import app.tether.core.Session
+import app.tether.core.Backends
 import app.tether.core.SessionPending
 import app.tether.core.SessionRef
 import app.tether.core.SessionState
@@ -253,5 +254,16 @@ class SessionListTest {
         assertTrue(r2.trust)
         assertFalse(r2.showFiles)
         assertTrue(newSessionRequest("/p", "go", "default", PermissionMode.DEFAULT, trust = false, showFiles = true).showFiles)
+    }
+
+    @Test
+    fun opencodeRequestDropsClaudeOnlyOptions() {
+        val r = newSessionRequest("/p", "go", "local/glm", PermissionMode.PLAN, trust = true, showFiles = true, backend = Backends.OPENCODE)
+        assertEquals(Backends.OPENCODE, r.backend)
+        assertEquals("local/glm", r.model)
+        assertEquals("plan", r.permissionMode)
+        assertFalse(r.trust)
+        assertFalse(r.showFiles)
+        assertNull(newSessionRequest("/p", "go", "default", PermissionMode.DEFAULT, trust = false).backend)
     }
 }
