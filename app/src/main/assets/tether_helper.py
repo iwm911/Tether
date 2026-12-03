@@ -1212,7 +1212,7 @@ def screen_seen(agent_id, key, qs, screen):
     lines = screen()
     if not lines:
         return seen
-    idx, multi = current_question(re.sub(r"\s+", "", "\n".join(lines)), qs)
+    idx, multi = question_on(lines, qs)
     if idx is None:
         return seen
     parsed = parse_question_screen(lines) or {}
@@ -1235,7 +1235,7 @@ def walk_question_tabs(agent_id, key, qs, tui_factory):
     seen = {}
     tui = tui_factory()
     try:
-        tui.qcur, multi = current_question(tui.screen_text(), qs)
+        tui.qcur, multi = question_on(tui.lines(), qs)
         start = tui.qcur
         if start is not None:
             seen[start] = multi
@@ -1297,9 +1297,10 @@ def screen_question_shown(lines):
 
 
 def question_in(shown, qs):
-    """The question read off the screen (screen_question_shown) is one of qs, word for word. The fuzzy
-    current_question is no test for this: the text above a question (an issue draft) can quote an earlier one."""
-    return bool(shown) and _norm(shown.get("question")) in [_norm(q.get("question")) for q in qs if isinstance(q, dict)]
+    """The question read off the screen (screen_question_shown) is one of qs, word for word, and the screen has as
+    many tabs as qs has questions (the same question can come back on its own). The fuzzy current_question is no
+    test for this: the text above a question (an issue draft) can quote an earlier one."""
+    return bool(shown) and max(1, len(shown.get("tabs") or [])) == len(qs) and _norm(shown.get("question")) in [_norm(q.get("question")) for q in qs if isinstance(q, dict)]
 
 
 def screen_questions(agent_id, since, screen, read_all=None):
@@ -1671,20 +1672,31 @@ def current_question(text, qs):
     return best, bool(CHECKBOX_RE.search(text))
 
 
+def question_on(lines, qs):
+    """current_question for a rendered screen: the question read word for word when it can be, else the fuzzy match.
+    A long question has a bar drawn down its left side and labels wrap next to a preview pane, which breaks up the
+    text the fuzzy match looks for."""
+    shown = parse_question_screen(lines)
+    same = [i for i, q in enumerate(qs) if shown and _norm(q.get("question")) == _norm(shown["question"])]
+    if len(same) == 1:
+        return same[0], bool(shown["multiSelect"])
+    return current_question(re.sub(r"\s+", "", "\n".join(lines)), qs)
+
+
 def goto_question(tui, qs, target, seen=None):
     """Moves the tab cursor to question target with ←/→, re-reading the screen after every press.
     Position is tracked on the Tui (tui.qcur). The screen is replayed in full, not read from the output
     since the press: switching between two similar questions repaints only the characters that differ,
     which leaves too little of either to recognise."""
     if not hasattr(tui, "qcur"):
-        tui.qcur, multi = current_question(tui.screen_text(), qs)
+        tui.qcur, multi = question_on(tui.lines(), qs)
         if seen is not None and tui.qcur is not None:
             seen[tui.qcur] = multi
     for _ in range(2 * len(qs) + 2):
         if tui.qcur == target:
             return True
         tui.send(b"\x1b[D" if (tui.qcur is None or tui.qcur > target) else b"\x1b[C", 0.9)
-        c2, multi = current_question(tui.screen_text(), qs)
+        c2, multi = question_on(tui.lines(), qs)
         tui.qcur = c2  # None = the Submit tab (or unreadable): keep stepping left
         if seen is not None and c2 is not None:
             seen[c2] = multi
@@ -6208,15 +6220,66 @@ def focus_type_something(tui, opts_n):
     raise HelperError("Couldn't reach the typed answer on the machine's screen.")
 
 
+def preview_layout(lines):
+    """The question on screen draws its options next to a preview pane. There a digit only moves the cursor (Enter
+    selects), and there is no "Type something" row, only notes on an option and "Chat about this" (2.1.335)."""
+    rows = [l.strip() for l in lines if l.strip()]
+    if any("n to add notes" in l for l in rows[-4:]):  # the key hints at the bottom
+        return True
+    bar = max([i for i, l in enumerate(lines) if "Submit" in l and (u"←" in l or u"→" in l)] or [-1])
+    first = next((i for i, l in enumerate(lines) if i > bar and l.lstrip().startswith(u"❯") and OPTION_RE.match(l)), None)
+    return first is not None and preview_column(lines, first) is not None
+
+
+def cursor_row(lines):
+    """The text of the lowest row the ❯ cursor is on ("2. Beta   │ …", "Chat about this"), or ""."""
+    return next((l.strip()[1:].strip() for l in reversed(lines) if l.strip().startswith(u"❯")), "")
+
+
+def move_cursor(tui, key, there, presses=1):
+    """Presses key (up to presses times) until there(the cursor's row). Enter must never go to another row: it would
+    give Claude an answer nobody picked."""
+    arrived = lambda t: there(cursor_row(t.lines()))  # noqa: E731
+    for _ in range(presses):
+        if arrived(tui):
+            return
+        tui.send(key, 0.3)
+        if arrived(tui) or tui.pump(1.2, until=arrived):
+            return
+    raise HelperError("Couldn't reach that choice on the machine's screen. Nothing was picked.")
+
+
+def typed_reply(questions, plan):
+    """The answers as a message, for a question the typed answer can't go into."""
+    said = []
+    for q, (kind, _n, val) in zip(questions, plan):
+        picks, text = {"other": ([], val), "multi_other": val, "multi": (val, None)}.get(kind) or ([val], None)
+        labels = [q["options"][c].get("label") or "" for c in picks]
+        said.append(", ".join(labels + ([text] if text else [])))
+    if len(said) == 1:
+        return said[0]
+    return "\n".join("%s\n→ %s" % (q.get("question") or "", a) for q, a in zip(questions, said))
+
+
 def press_answers(tui, qs, questions, plan):
-    """Types the plan into the question UI (single = digit; multi = digits + →; other = n+1, paste, Enter;
-    multi with a typed answer = digits, ↑ to "Type something", paste (that checks it), ↓ to Submit, Enter)."""
+    """Types the plan into the question UI (single = digit, + Enter next to a preview pane; multi = digits + →;
+    other = n+1, paste, Enter; multi with a typed answer = digits, ↑ to "Type something", paste (that checks it),
+    ↓ to Submit, Enter). Returns None, or the message to send next: a question with previews takes no typed answer,
+    so "Chat about this" closes the questions and the answers go to Claude as a reply."""
     if not goto_question(tui, qs, 0):
         raise HelperError("Couldn't find the first question on the machine's screen.")
     for i, (kind, opts_n, val) in enumerate(plan):
         if i and not goto_question(tui, qs, i):
             raise HelperError("Lost track of the questions on the machine's screen.")
-        if kind == "single":
+        previews = kind in ("single", "other") and preview_layout(tui.lines())
+        if previews and kind == "other":
+            move_cursor(tui, KEY_BYTES["down"], lambda row: row.startswith("Chat about this"), opts_n + 2)
+            tui.send(b"\r", 1.0)
+            return typed_reply(questions, plan)
+        if previews:
+            move_cursor(tui, str(val + 1).encode(), lambda row: row.startswith("%d." % (val + 1)))
+            tui.send(b"\r", 1.0)
+        elif kind == "single":
             tui.send(str(val + 1).encode(), 1.0)
         elif kind == "other":
             tui.send(str(opts_n + 1).encode(), 0.8)
@@ -6243,6 +6306,7 @@ def press_answers(tui, qs, questions, plan):
                 tui.send(b"1", 1.0)
                 break
             tui.send(b"\x1b[C", 0.9)
+    return None
 
 
 def cmd_ask(opts, arg):
@@ -6264,12 +6328,14 @@ def cmd_ask(opts, arg):
     plan = question_plan(questions, answers)
     tui = factory()
     try:
-        press_answers(tui, qs, questions, plan)
+        message = press_answers(tui, qs, questions, plan)
     finally:
         tui.close()
     s = wait_session(ref.sid, lambda x: x["state"] != "needs_you", 6.0)
     if s is None or s["state"] == "needs_you":
         raise HelperError("Claude is still waiting — the answer may not have gone through. Try again.")
+    if message:
+        reply_retrying(ref.short, message)
     emit(s)
 
 

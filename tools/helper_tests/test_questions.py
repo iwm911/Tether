@@ -210,6 +210,111 @@ class ToolInputTest(unittest.TestCase):
         self.assertEqual(multi, [True, False])
 
 
+class PickerTui(object):
+    """Claude Code 2.1.335's question picker, for press_answers. Each question is (question, label rows, previews).
+    Next to a preview pane a digit only moves the cursor and Enter selects; in the plain list a digit selects."""
+
+    def __init__(self, qs, stuck=False):
+        self.qs, self.stuck = qs, stuck
+        self.at, self.cur, self.answers, self.chat, self.keys = 0, 0, {}, False, []
+
+    def lines(self):
+        if self.chat or self.at >= len(self.qs):
+            return ["Ready to submit your answers?", "", "❯ 1. Submit answers", "  2. Cancel"]
+        question, labels, previews = self.qs[self.at]
+        rule = "─" * COLS
+        out = ["❯ 1. an earlier message", rule]
+        out += [" ☐ Layout" if len(self.qs) == 1 else "←  ☐ Layout  ☐ Palette  ✔ Submit  →", ""]
+        out += ["│ " + l for l in question] + [""]
+        left = []
+        for n, rows in enumerate(labels):
+            left += [("❯ " if n == self.cur else "  ") + "%d. %s" % (n + 1, rows[0])] + ["    " + r for r in rows[1:]]
+        chat = "❯ " if self.cur == len(labels) else "  "
+        if not previews:
+            return out + left + ["  %d. Type something." % (len(labels) + 1), rule, "  %d. Chat about this" % (len(labels) + 2),
+                                 "", "Enter to select · ↑/↓ to navigate · Esc to cancel"]
+        box = ["┌" + "─" * 42 + "┐"] + ["│ preview" + " " * 34 + "│"] * max(4, len(left)) + ["└" + "─" * 42 + "┘"]
+        left += [""] * (len(box) - len(left))
+        out += [l.ljust(34) + b for l, b in zip(left, box)]
+        return out + ["", " " * 34 + "Notes: press n to add notes", "", rule, chat + "Chat about this", "",
+                      "Enter to select · ↑/↓ to navigate · n to add notes · Esc to cancel"]
+
+    def send(self, data, wait=0.8):
+        self.keys.append(data)
+        if self.chat or self.at >= len(self.qs):
+            return
+        _q, labels, previews = self.qs[self.at]
+        if data == b"\x1b[B":
+            self.cur = min(self.cur + 1, len(labels))
+        elif data.isdigit() and int(data) <= len(labels) and not self.stuck:
+            self.cur = int(data) - 1
+            if not previews:
+                self.select()
+        elif data == b"\r":
+            if self.cur == len(labels):
+                self.chat = True
+            else:
+                self.select()
+
+    def select(self):
+        self.answers[self.at] = self.cur
+        self.at, self.cur = self.at + 1, 0
+
+    def pump(self, seconds, until=None):
+        return until is None
+
+    def mark(self):
+        return 0
+
+    def text(self, since=0):
+        return "".join("".join(self.lines()).split())
+
+
+class PressAnswersTest(unittest.TestCase):
+    LAYOUT = (["Which layout?"], [["Alpha"], ["Beta"], ["Gamma"]], True)
+    LONG = (["You are designing the main screen for a companion app that lets people watch long running", "coding sessions,"
+             " answer prompts, read replies and send messages while away from their desk. Which", "layout comes first?"],
+            [["Bottom sheet with actions", "reachable by your thumb"], ["Full screen cards that", "you swipe between sessions"]],
+            True)
+
+    def press(self, tui, answers):
+        qs = [{"question": " ".join(q), "options": [{"label": " ".join(l)} for l in labels]} for q, labels, _p in tui.qs]
+        return h.press_answers(tui, qs, qs, h.question_plan(qs, answers))
+
+    def test_enter_selects_next_to_a_preview_pane(self):
+        for choice in range(3):
+            tui = PickerTui([self.LAYOUT])
+            self.assertIsNone(self.press(tui, [{"choices": [choice]}]))
+            self.assertEqual(tui.answers, {0: choice})
+
+    def test_a_digit_alone_selects_in_the_plain_list(self):
+        tui = PickerTui([(self.LAYOUT[0], self.LAYOUT[1], False)])
+        self.press(tui, [{"choices": [1]}])
+        self.assertEqual((tui.answers, tui.keys), ({0: 1}, [b"2"]))
+
+    def test_long_question_with_wrapped_labels_then_a_plain_one(self):
+        tui = PickerTui([self.LONG, (["Which palette?"], [["Ocean"], ["Forest"]], False)])
+        self.press(tui, [{"choices": [1]}, {"choices": [0]}])
+        self.assertEqual(tui.answers, {0: 1, 1: 0})
+        self.assertEqual(tui.keys, [b"2", b"\r", b"1", b"1"])  # the last one is "Submit answers"
+
+    def test_typed_answer_next_to_a_preview_pane_goes_as_a_message(self):
+        # There is no "Type something" row: the old keys (4, paste, Enter) picked the option under the cursor.
+        tui = PickerTui([self.LAYOUT])
+        self.assertEqual(self.press(tui, [{"other": "Make it round"}]), "Make it round")
+        self.assertEqual((tui.answers, tui.chat), ({}, True))
+        tui = PickerTui([self.LAYOUT, (["Which palette?"], [["Ocean"], ["Forest"]], True)])
+        self.assertEqual(self.press(tui, [{"choices": [1]}, {"other": "Grey"}]),
+                         "Which layout?\n→ Beta\nWhich palette?\n→ Grey")
+        self.assertTrue(tui.chat)
+
+    def test_no_enter_when_the_cursor_is_not_on_the_choice(self):
+        tui = PickerTui([self.LAYOUT], stuck=True)
+        with self.assertRaises(h.HelperError):
+            self.press(tui, [{"choices": [2]}])
+        self.assertNotIn(b"\r", tui.keys)
+
+
 class TabWalkTest(unittest.TestCase):
     """2.1.292 writes the tool_use only once answered and a passive read sees one tab: the rest come from a walk."""
     ST = {"needs": "q-walk", "block": {"questions": [{"question": q["question"], "options": q["options"]} for q in QS]}}
@@ -336,6 +441,11 @@ class TabWalkTest(unittest.TestCase):
         qs, multi = h.ensure_multi("lateragent", {}, StillTui)
         self.assertEqual([q["question"] for q in qs], ["Create the issue as drafted?"])
         self.assertEqual(multi, [False])
+
+    def test_a_lone_question_is_not_one_of_an_earlier_set_with_the_same_words(self):
+        both = [{"question": "Which layout?"}, {"question": "Which palette?"}]
+        self.assertFalse(h.question_in({"question": "Which layout?", "tabs": ["Layout"]}, both))
+        self.assertTrue(h.question_in({"question": "Which layout?", "tabs": ["Layout", "Palette"]}, both))
 
     def test_a_permission_prompt_is_not_read_as_a_question(self):
         lines = ["Bash command", "", "  rm -rf build", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "",
