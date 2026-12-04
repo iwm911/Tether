@@ -59,6 +59,8 @@ class SessionReducer(
     private var sessionFromFollow = false
     private var draft: String? = null
     private var draftSeq = 0
+    /** Transcript uuid of a message that streamed → the key its streaming row had, so it stays that row. */
+    private val landedDrafts = HashMap<String, String>()
     /** Normalised text of the last top-level assistant text that landed (stale-draft guard). */
     private var lastFinalNorm: String? = null
     private var status: SessionStatusLine? = null
@@ -241,7 +243,8 @@ class SessionReducer(
         if (type == "assistant" && !sidechain && o.str("parent_tool_use_id") == null) {
             val text = assistantText(o)
             if (text != null) {
-                lastFinalNorm = normalize(text)
+                lastFinalNorm = normalize(text.replace(FENCE, ""))
+                if (draft != null && e.uuid != null) landedDrafts[e.uuid] = draftKey()
                 clearDraft()
             } else if (hasToolBlock(o)) {
                 clearDraft() // a tool call landed: whatever the screen showed before it is not a reply
@@ -267,6 +270,8 @@ class SessionReducer(
         draft = text
         version++
     }
+
+    private fun draftKey() = "draft:$draftSeq"
 
     private fun clearDraft() {
         if (draft == null) return
@@ -296,7 +301,14 @@ class SessionReducer(
         val base = transcript.snapshot()
         val s = session
         val d = draft
-        val items = if (d != null) base.items + ChatItem.AssistantText(key = "draft:$draftSeq", text = d, streaming = true) else base.items
+        val landed = if (landedDrafts.isEmpty()) base.items else {
+            val used = HashSet<String>() // a line with two text blocks: only the first takes the row over
+            base.items.map { item ->
+                val row = (item as? ChatItem.AssistantText)?.uuid?.let(landedDrafts::get)
+                if (row != null && used.add(row)) item.copy(draftKey = row) else item
+            }
+        }
+        val items = if (d != null) landed + ChatItem.AssistantText(key = draftKey(), text = d, streaming = true) else landed
         val pending = s?.pending
         val runStatus = runStatusOf(s)
         val sessionTasks = tasks.values.toList()
@@ -472,6 +484,9 @@ class SessionReducer(
     companion object {
         const val SEND_MESSAGE = app.tether.core.SEND_MESSAGE
         const val CROSS_SESSION_TAG = "<cross-session-message"
+
+        /** The ``` lines of a code block: not on the screen a draft is cut from. */
+        private val FENCE = Regex("(?m)^[ \\t]*(?:```|~~~).*$")
 
         /** Letters and digits only, lower-cased: screen text and markdown compare equal. */
         internal fun normalize(s: String): String {

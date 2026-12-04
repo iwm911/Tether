@@ -60,6 +60,7 @@ conversations are ordinary Claude Code sessions and show up through their transc
 """
 
 import codecs
+import difflib
 import errno
 import glob
 import io
@@ -3976,7 +3977,7 @@ SPINNER_RE = re.compile(u"^\\s{0,4}[·✢✳✶✻✽*∗]\\s+(\\S[^()…]*…)\
 TURN_DONE_RE = re.compile(u"^\\s?[·✢✳✶✻✽*∗]\\s+\\S[^…]*\\bfor\\s+(?:\\d+h\\s*)?(?:\\d+m\\s*)?\\d+s\\b")
 MESSAGE_GLYPHS = (u"●", u"⏺")  # ● (Linux) / ⏺ (macOS)
 TOOL_LINE_RE = re.compile(r"^[A-Za-z_][\w.:-]*\(.*\)?\s*$|.*\(ctrl\+o to expand\)\s*$")
-LIST_START_RE = re.compile(u"^(?:[-*+•]\\s|\\d+[.)]\\s|#|>|\\||```|⎿)")
+LIST_START_RE = re.compile(u"^(?:[-*+•]\\s|\\d+[.)]\\s|#|>|\\||```|⎿|[┌├└│])")
 # A tool header's name: "Bash", "TodoWrite", "Web Search", "context7 - resolve-library-id (MCP)", "mcp__x__y".
 # While the input streams the CLI shows the bare name ("● Bash"); then "● Bash(cmd", wrapped over rows when long,
 # for a moment before its "⎿" line. Neither is a reply.
@@ -4046,11 +4047,69 @@ def input_box_top(lines):
     return None
 
 
-def screen_draft(lines, working=False):
+def markdown_tables(rows):
+    """Tables the terminal drew with box lines (┌─┬─┐ │ a │ b │ …), also one still being drawn, as Markdown tables.
+    Anything else with box characters (a diagram) is left alone."""
+    out, i = [], 0
+    while i < len(rows):
+        top = rows[i].strip()
+        cols = top.count(u"┬") + 1
+        if cols < 2 or not re.match(u"^┌[─┬]+┐$", top):
+            out.append(rows[i])
+            i += 1
+            continue
+        j, cells, cur = i + 1, [], None
+        while j < len(rows):
+            t = rows[j].strip()
+            if t.startswith(u"│") and t.endswith(u"│") and t.count(u"│") == cols + 1:
+                parts = [c.strip() for c in t[1:-1].split(u"│")]
+                # Rows without a rule between them are one table row whose cells wrapped.
+                cur = parts if cur is None else [(a + " " + b).strip() for a, b in zip(cur, parts)]
+            elif re.match(u"^[├└][─┼┴]+[┤┘]$", t):
+                if cur is not None:
+                    cells.append(cur)
+                cur = None
+                if t[0] == u"└":
+                    j += 1
+                    break
+            else:
+                break
+            j += 1
+        if cur is not None:
+            cells.append(cur)
+        if not cells:
+            out.append(rows[i])
+            i += 1
+            continue
+        pad = rows[i][:len(rows[i]) - len(rows[i].lstrip())]
+        md = ["| " + " | ".join(c.replace("|", "\\|") for c in row) + " |" for row in cells]
+        out += [pad + l for l in [md[0], "|" + " --- |" * cols] + md[1:]]
+        i = j
+    return out
+
+
+STITCH_WINDOW = 400  # rows of the reply so far searched for the screen's rows
+STITCH_MIN_CHARS = 12  # what the shared rows must hold at least: blank rows or a lone "}" prove nothing
+
+
+def stitch_rows(kept, shown):
+    """The reply's rows so far (kept) continued by the rows now on screen, whose top has scrolled away. Where they
+    overlap the screen wins (its last row has grown, a table was redrawn). Nothing in common: kept, unchanged."""
+    base = max(0, len(kept) - STITCH_WINDOW)
+    m = difflib.SequenceMatcher(None, kept[base:], shown, autojunk=False).find_longest_match(
+        0, len(kept) - base, 0, len(shown))
+    if sum(len(l.strip()) for l in shown[m.b:m.b + m.size]) < STITCH_MIN_CHARS:
+        return kept
+    return kept[:base + m.a] + shown[m.b:]
+
+
+def screen_draft(lines, working=False, kept=None):
     """(draft text or None, status {verb, elapsedS, tokens} or None) from a rendered screen: the in-progress
     reply is the block after the last ● above the spinner line; soft-wrapped lines are joined again.
     While some replies stream (numbered lists) the CLI drops the spinner: with working=True (the session
-    is mid-turn) the prompt box's top rule anchors the block instead."""
+    is mid-turn) the prompt box's top rule anchors the block instead.
+    kept: a list this function keeps the reply's rows in from one screen to the next, so a reply taller than the
+    terminal (its ● scrolled off the top) still streams whole."""
     spin = None
     for i in range(len(lines) - 1, -1, -1):
         if SPINNER_RE.match(lines[i]):
@@ -4066,16 +4125,21 @@ def screen_draft(lines, working=False):
         el, tok = parse_spinner(m.group(2))
         status = {"verb": m.group(1).strip(), "elapsedS": el, "tokens": tok}
     start = None
+    scrolled = bool(kept)  # no ● and nothing else that ends the search: the reply's top is above the screen
     for i in range(spin - 1, -1, -1):
         t = lines[i].lstrip()
         if t.startswith(MESSAGE_GLYPHS):
             start = i
+            scrolled = False
             break
         if t.startswith(u"❯") or is_rule(t):
+            scrolled = False
             break  # the prompt echo or a rule: nothing streamed since
-    if start is None:
+    if start is None and not scrolled:
+        if kept:
+            del kept[:]
         return None, status
-    block = lines[start:spin]
+    block = lines[start or 0:spin]
     for k in range(1, len(block)):
         if TURN_DONE_RE.match(block[k]):
             block = block[:k]  # the turn ended (the state lags): the closing line is not part of the reply
@@ -4084,6 +4148,10 @@ def screen_draft(lines, working=False):
     # setup): not reply text. Reply lines sit at the ● indent, never 40+ columns in.
     while block and (not block[-1].strip() or right_aligned_chrome(block[-1])):
         block.pop()
+    if scrolled:
+        block = stitch_rows(kept, [l.rstrip() for l in block])
+    if kept is not None:
+        kept[:] = [l.rstrip() for l in block]
     if not block:
         return None, status
     first = block[0]
@@ -4107,7 +4175,7 @@ def screen_draft(lines, working=False):
         else:
             out.append(text.rstrip())
         raws.append(raw)
-    text = "\n".join(out).strip("\n")
+    text = "\n".join(markdown_tables(out)).strip("\n")
     return (text or None), status
 
 
@@ -4123,6 +4191,7 @@ class ScreenTracker(object):
         self.screen = WideScreen(self.rows, self.cols)
         self.pending = ""
         self.dirty = True
+        self.kept = []  # the in-progress reply's rows, also those scrolled off the top
 
     def feed(self, text):
         if not text:
@@ -4146,12 +4215,24 @@ class ScreenTracker(object):
 
     def read(self, working=False):
         self.dirty = False
-        return screen_draft(self.screen.lines(), working)
+        return screen_draft(self.screen.lines(), working, self.kept)
+
+    def forget_reply(self):
+        """The reply on screen has landed in the transcript: rows still showing are not a new one's."""
+        del self.kept[:]
 
 
 def text_key(s):
     """Letters and digits only: what survives markdown rendering on the screen."""
     return re.sub(r"[\W_]+", "", s or "", flags=re.U).lower()
+
+
+FENCE_RE = re.compile(r"^[ \t]*(?:```|~~~).*$", re.M)
+
+
+def landed_key(s):
+    """text_key of a transcript text: the screen shows a code block without its ``` lines (and their language)."""
+    return text_key(FENCE_RE.sub("", s or ""))
 
 
 TN_FIELDS = ("task-id", "tool-use-id", "output-file", "status", "summary")
@@ -4249,7 +4330,7 @@ class TranscriptEvents(object):
                                           for i, x in enumerate(inp["todos"]) if isinstance(x, dict)]
                         evs.append({"e": "todos", "listId": self.sid, "items": self.todowrite})
                 elif b.get("type") == "text" and isinstance(b.get("text"), str) and b["text"].strip():
-                    self.landed.append(text_key(b["text"]))
+                    self.landed.append(landed_key(b["text"]))
                     evs.append(("landed",))
         return evs
 
@@ -4873,6 +4954,7 @@ class Follower(object):
         return bool(k) and any(l.endswith(k) for l in self.tev.landed)
 
     def on_landed(self):
+        self.screen.forget_reply()
         if self.draft is not None:
             self.clear_draft()
 
@@ -4890,10 +4972,10 @@ class Follower(object):
         elif self.draft is not None:
             if text and self.landed_draft(text):
                 self.clear_draft()
-            elif st is None and self.clear_at is None:
-                self.clear_at = now + 3.0  # the turn ended: give the transcript line a moment to land
-            elif st is not None:
-                self.clear_draft()
+            elif self.clear_at is None and not (st is None and self.working):
+                # A tool call or prompt follows the reply, or the turn ended: give the transcript line a moment to
+                # land, so the finished message replaces the draft instead of the text vanishing in between.
+                self.clear_at = now + 3.0
 
     # ── main loop ──
     def prime_workflows(self):

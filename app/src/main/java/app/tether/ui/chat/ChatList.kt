@@ -126,6 +126,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 
 import androidx.compose.runtime.snapshotFlow
 
@@ -201,8 +202,9 @@ private fun ChatItem.verticalGap(): Dp = when (this) {
 }
 
 /**
- * The conversation list. Follows the bottom while the user is there (streaming text included),
- * stops following as soon as they drag up, and offers a "New activity" pill to jump back.
+ * The conversation list. Follows the bottom while the user is there, until a reply fills the screen: its first
+ * line then stays at the top and the rest is written below the fold ([LiveRow]). Stops following as soon as they
+ * drag up, and offers a "New activity" pill to jump back.
  *
  * Laid out bottom-up ([LazyColumn] `reverseLayout`, index 0 = newest) so a long transcript opens
  * anchored at the latest message instead of rendering from the top and chasing the end as rows
@@ -234,7 +236,7 @@ internal fun ChatList(
     val dragged by listState.interactionSource.collectIsDraggedAsState()
     var follow by rememberSaveable { mutableStateOf(true) }
     // Holding the user's place: don't re-arm following just because the list sits at the end. Set when
-    // they leave (pause) or reopen at a saved place; released by their own scroll or the pill.
+    // they leave (pause), reopen at a saved place, or a reply fills the screen; released by their own scroll or the pill.
     var hold by rememberSaveable { mutableStateOf(false) }
     var countAtUnfollow by rememberSaveable { mutableIntStateOf(0) }
     val itemCount by rememberUpdatedState(items.size)
@@ -262,7 +264,9 @@ internal fun ChatList(
         val newest = currentItems.lastOrNull()?.key ?: return null
         val row = listState.layoutInfo.visibleItemsInfo.firstOrNull { (it.key as? String)?.startsWith("__") == false } ?: return null
         val offset = if (row.index == listState.firstVisibleItemIndex) listState.firstVisibleItemScrollOffset else 0
-        return ReadingAnchor(row.key as String, offset, newest, following = follow && !listState.canScrollBackward)
+        // The message's own key: its row's key is the draft's if it streamed, which no later visit knows.
+        val key = currentItems.firstOrNull { it.rowKey == row.key }?.key ?: return null
+        return ReadingAnchor(key, offset, newest, following = follow && !listState.canScrollBackward)
     }
     fun save() {
         val id = readingKey ?: return
@@ -320,7 +324,7 @@ internal fun ChatList(
     // within the same frame instead.
     // Back from a pause with new rows: the list's own anchor is the footer (always index 0), which would
     // carry the new rows into view. Pin the row the user was reading instead, in the same frame.
-    val newestKey = items.lastOrNull()?.key
+    val newestKey = items.lastOrNull()?.rowKey
     val pinnedNewest = remember { arrayOf(newestKey) }
     SideEffect {
         if (newestKey != pinnedNewest[0]) {
@@ -331,14 +335,22 @@ internal fun ChatList(
                 pausedAt[0] = null
                 follow = true
             }
-            val p = pausedAt[0]
-            val chrono = p?.let { a -> items.indexOfLast { it.key == a.key } } ?: -1
+            // Holding with the footer still peeking in: the same, the list's own anchor is the footer.
+            val p = pausedAt[0] ?: if (hold && footer != null && listState.firstVisibleItemIndex == 0 && !listState.isScrollInProgress) capture() else null
+            // A draft seen at the pause may have landed since: its row goes by its own key now.
+            val chrono = p?.let { a -> items.indexOfLast { it.key == a.key || it.rowKey == a.key } } ?: -1
             if (p != null && chrono >= 0) {
                 pausedAt[0] = null
                 listState.requestScrollToItem(leadRows + items.lastIndex - chrono, p.offset)
             } else if (follow && !dragged) listState.requestScrollToItem(0)
         }
     }
+
+    // Rows that arrive while the list is open unfold; those it opened with are just there.
+    val opened = remember { booleanArrayOf(false) }
+    LaunchedEffect(loading) { if (!loading) { withFrameNanos { }; opened[0] = true } }
+    val growth = remember { LiveGrowth() }
+    val growing = growth.active || (items.lastOrNull() as? ChatItem.AssistantText)?.streaming == true
 
     val showPill by remember { derivedStateOf { !follow && listState.canScrollBackward } }
     val hasNew = !follow && items.size > countAtUnfollow
@@ -370,17 +382,39 @@ internal fun ChatList(
                     )
                 }
             }
-            items(items.asReversed(), key = { it.key }, contentType = { it.contentType() }) { item ->
+            items(items.asReversed(), key = { it.rowKey }, contentType = { it.contentType() }) { item ->
+                val arrived = remember { item is ChatItem.AssistantText && opened[0] && follow && item.rowKey == newestKey }
+                val live = remember { arrived || (item is ChatItem.AssistantText && item.streaming) }
                 val m = Modifier
                     .animateItem(
-                        fadeInSpec = tween(Motion.Medium),
-                        placementSpec = spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = IntOffset.VisibilityThreshold),
+                        // Keeping the place as a reply grows makes the list take its rows for new ones: they would blink.
+                        fadeInSpec = if (live || growing) null else tween(Motion.Medium),
+                        // While a reply grows, the rows above ride on it; a spring each would trail behind and overlap it.
+                        placementSpec = if (growing) null else spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = IntOffset.VisibilityThreshold),
                         fadeOutSpec = tween(Motion.Short),
                     )
                     .fillMaxWidth()
                     .padding(horizontal = Space.gutter, vertical = item.verticalGap())
                 if (item is ChatItem.Permission) permission(item, m)
-                else ChatItemView(item, m, showThinking = showThinking, compactTools = compactTools)
+                else if (live && item is ChatItem.AssistantText) {
+                    LiveRow(
+                        rowKey = item.rowKey,
+                        listState = listState,
+                        growth = growth,
+                        streaming = item.streaming,
+                        fromZero = arrived,
+                        following = { follow && !dragged },
+                        onHold = {
+                            follow = false
+                            hold = true
+                            countAtUnfollow = itemCount
+                        },
+                        onKeptPlace = { px ->
+                            pausedAt[0]?.let { a -> if (a.key == item.key || a.key == item.rowKey) pausedAt[0] = a.copy(offset = (a.offset + px).coerceAtLeast(0)) }
+                        },
+                        modifier = m,
+                    ) { ChatItemView(item, Modifier, showThinking = showThinking, compactTools = compactTools) }
+                } else ChatItemView(item, m, showThinking = showThinking, compactTools = compactTools)
             }
             if (loading && items.isEmpty()) {
                 item(key = "__skeleton", contentType = 101) {

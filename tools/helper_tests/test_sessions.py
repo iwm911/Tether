@@ -624,6 +624,52 @@ class ScreenDraftTest(unittest.TestCase):
         self.assertFalse(h.right_aligned_chrome(u"  2. Sun is old."))
         self.assertTrue(h.right_aligned_chrome(u" " * 60 + u"1.2k tokens"))
 
+    def scrolled(self, reply, height, upto):
+        """The terminal once `upto` rows of the reply are written: a window of `height` rows over the conversation."""
+        rule = u"─" * 110
+        talk = [u"❯ explain it", u""] + [(u"● " if i == 0 else u"  ") + l if l else u"" for i, l in enumerate(reply[:upto])]
+        return talk[-height:] + [u"", u" " * 110, rule, u"❯", rule, u"  ⏵⏵ auto mode on"]
+
+    def test_a_reply_taller_than_the_terminal_streams_whole(self):
+        # Recorded live (2.1.336): once the ● scrolled off the top the draft froze, then was cleared mid-reply, and
+        # the text vanished from the phone until the whole message landed.
+        reply = []
+        for i in range(30):
+            reply += [u"Paragraph %d says something of its own." % i, u""]
+        kept, prev = [], ""
+        for upto in range(1, len(reply), 6):
+            d, _ = h.screen_draft(self.scrolled(reply, 20, upto), True, kept)
+            self.assertEqual(d, u"\n".join(reply[:upto]).strip())
+            self.assertTrue(d.startswith(prev))
+            prev = d
+        # Nothing in common with what came before: the reply stays as it was instead of going blank.
+        rule = u"─" * 110
+        lost = [u"  something else entirely, far below", u"", rule, u"❯", rule]
+        self.assertEqual(h.screen_draft(lost, True, kept)[0], prev)
+        # A new prompt ends it.
+        self.assertEqual(h.screen_draft([u"❯ next", u"", rule, u"❯", rule], True, kept), (None, None))
+        self.assertEqual(kept, [])
+        self.assertEqual(h.screen_draft(lost, True, kept), (None, None))
+
+    def test_stitching_takes_the_grown_last_row(self):
+        kept = [u"● First row of the reply", u"  second row of the reply", u"  third r"]
+        shown = [u"  second row of the reply", u"  third row", u"  fourth"]
+        self.assertEqual(h.stitch_rows(kept, shown), kept[:1] + shown)
+        self.assertEqual(h.stitch_rows(kept, [u"  }", u"", u"  x"]), kept)
+
+    def test_drawn_tables_become_markdown(self):
+        table = [u"  ┌───────┬──────────────┐", u"  │ Phase │    Growth    │", u"  ├───────┼──────────────┤",
+                 u"  │ Slow  │ doubles per  │", u"  │ start │ RTT          │", u"  ├───────┼──────────────┤",
+                 u"  │ Fast  │ a | b        │", u"  └───────┴──────────────┘"]
+        tail = [u"", u"✶ Herding… (1s)"]
+        d, _ = h.screen_draft([u"● Phases:", u""] + table + tail)
+        self.assertEqual(d, u"Phases:\n\n| Phase | Growth |\n| --- | --- |\n| Slow start | doubles per RTT |\n| Fast | a \\| b |")
+        # Still being drawn: no closing line yet.
+        d, _ = h.screen_draft([u"● Phases:", u""] + table[:4] + tail)
+        self.assertEqual(d, u"Phases:\n\n| Phase | Growth |\n| --- | --- |\n| Slow | doubles per |")
+        box = [u"● See:", u"  ┌─────┐", u"  │ app │", u"  └─────┘"]
+        self.assertIn(u"┌─────┐\n│ app │\n└─────┘", h.screen_draft(box + tail)[0])
+
     def test_wide_characters_take_two_cells(self):
         s = h.WideScreen(rows=3, cols=20)
         s.feed(u"你好\x1b[5Gab")
@@ -1660,6 +1706,13 @@ class StaleDraftTest(unittest.TestCase):
         f = self.follower("Let me check the tests.\n\nAll **done**.")
         self.assertTrue(f.landed_draft("Let me check the tests. All done."))
         self.assertTrue(f.landed_draft("All done."))  # its top scrolled off the screen
+
+    def test_a_code_blocks_fence_is_not_on_the_screen(self):
+        tev = h.TranscriptEvents("x")
+        tev.landed.append(h.landed_key("Run:\n\n```python\nprint(1)\n```\nDone."))
+        f = h.Follower.__new__(h.Follower)
+        f.tev = tev
+        self.assertTrue(f.landed_draft("Run:\n\nprint(1)\n\nDone."))
 
     def test_a_new_reply_opening_like_an_earlier_one_streams(self):
         f = self.follower("Let me check the tests.", "Everything is done and the build passed.")
