@@ -231,6 +231,8 @@ data class ToolResultData(
 /** One row of the conversation. [key] is stable across updates (use as LazyColumn key). */
 sealed interface ChatItem {
     val key: String
+    /** Identity of the item's row in the list; differs from [key] only for a message that streamed before it landed. */
+    val rowKey: String get() = key
 
     data class User(
         override val key: String,
@@ -253,7 +255,11 @@ sealed interface ChatItem {
         val streaming: Boolean = false,
         /** Transcript uuid of this block. */
         val uuid: String? = null,
-    ) : ChatItem
+        /** Key of the streaming row this message was before it landed: the list keeps it in that same row. */
+        val draftKey: String? = null,
+    ) : ChatItem {
+        override val rowKey: String get() = draftKey ?: key
+    }
 
     data class Thinking(
         override val key: String,

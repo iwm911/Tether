@@ -136,6 +136,32 @@ class SessionReducerTest {
     }
 
     @Test
+    fun aLandedMessageStaysInItsDraftsRow() {
+        val r = reducer()
+        r.accept(FollowEvent.Draft("Hello wor"))
+        val row = r.snapshot().items.last().rowKey
+        r.accept(assistant("a1", "Hello **world**"))
+        val landed = r.snapshot().items.single() as ChatItem.AssistantText
+        assertEquals("Hello **world**", landed.text)
+        assertEquals(row, landed.rowKey)
+        assertFalse(row == landed.key) // its own key is the transcript's, so a saved reading position finds it again
+        r.accept(FollowEvent.Draft("Next"))
+        assertEquals(2, r.snapshot().items.map { it.rowKey }.distinct().size)
+        r.accept(FollowEvent.DraftClear)
+        r.accept(assistant("a2", "Never streamed"))
+        assertEquals(r.snapshot().items.last().key, r.snapshot().items.last().rowKey)
+    }
+
+    @Test
+    fun aLandedCodeBlockStillOnScreenIsNotANewDraft() {
+        val r = reducer()
+        r.accept(FollowEvent.Draft("Run:\n\nprint(1)"))
+        r.accept(assistant("a1", "Run:\\n\\n```python\\nprint(1)\\n```"))
+        r.accept(FollowEvent.Draft("Run:\n\nprint(1)")) // the screen shows no ``` lines
+        assertNull(r.snapshot().live!!.draft)
+    }
+
+    @Test
     fun staleDraftIgnoredUntilTheNextPrompt() {
         val r = reducer()
         r.accept(FollowEvent.Draft("Hel"))
