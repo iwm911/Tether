@@ -45,6 +45,16 @@ Machine
     commands [--cwd P]           {commands: [{name, description, argumentHint}]} from claude's initialize reply
     models                       {models: [{value, displayName, description, resolvedModel?}], source}: Claude Code's
                                  /model list for this account (asked once per Claude version and account, cached)
+
+Accounts (Claude logins kept per machine in ~/.tether/accounts.json; switching puts one back in Claude Code's place)
+    accounts                     {accounts: [{id, email, name, org, plan, current, lastUsedAt, signInExpiresAt?,
+                                 expired?}], current, supported, reason?, login?: {url}} (saves the live login first)
+    account-use <id>             switch Claude Code on this machine to that account -> accounts reply
+    account-forget <id>          drop a saved account (not the current one) -> accounts reply
+    account-login                stdin {email?} -> {url}: starts `claude auth login`; open url, sign in, then
+    account-login-code           stdin {code} -> accounts reply + {added: id} (the new account is now current)
+    account-login-cancel         {ok}
+  Account errors: ENOACCOUNT (no saved sign-in), EEXPIRED (it ran out: sign in again), ELOGIN (sign-in failed).
 Global option: --claude PATH (explicit claude binary).
 
 opencode
@@ -430,6 +440,11 @@ def cmd_probe(opts):
         # opencode's background service, when it runs here (its sessions are listed next to Claude Code's).
         "opencodeVersion": oc_ver,
     })
+    try:
+        with accounts_lock():
+            sync_current_account()  # a saved account keeps its freshest tokens even if it is switched elsewhere
+    except Exception:  # noqa: BLE001 - never fail a probe over this
+        pass
 
 
 PLAN_NAMES = {"claude_pro": "Claude Pro", "claude_max": "Claude Max", "claude_team": "Claude Team",
@@ -2778,6 +2793,573 @@ def daemon_status():
 
 def cmd_daemon_status(opts):
     emit(daemon_status())
+
+
+# ───────────────────────────────────────── accounts: several Claude logins per machine ─────────────────────────────────────────
+#
+# Claude Code keeps one login: its OAuth tokens in ~/.claude/.credentials.json (the macOS keychain item
+# "Claude Code-credentials" on a Mac) and the profile it shows in ~/.claude.json's oauthAccount. Tether keeps a
+# copy of each login it has seen on this machine (~/.tether/accounts.json, 0600, like Claude Code's own file; on a
+# Mac the tokens go in the keychain), refreshed every time it looks, and switches by putting one back. Running
+# Claude Code processes notice the changed file and carry on with the new login; the account that is not in use
+# stays signed in for as long as its refresh token lasts (about a month), after which it needs a new sign-in.
+#
+# Adding an account runs `claude auth login` in a pty kept by a detached worker: `account-login` returns the
+# sign-in URL for the phone's browser, `account-login-code` types the code the sign-in page shows into it.
+
+ACCOUNTS_PATH = os.path.join(TETHER_DIR, "accounts.json")
+LOGIN_DIR = os.path.join(TETHER_DIR, "login")
+LOGIN_STATE = os.path.join(LOGIN_DIR, "state.json")
+LOGIN_FIFO = os.path.join(LOGIN_DIR, "code.fifo")
+LOGIN_LOG = os.path.join(LOGIN_DIR, "output.log")
+LOGIN_TIMEOUT = 15 * 60
+LOGIN_CODE_WAIT = 90
+KEYCHAIN_SERVICE = "Claude Code-credentials"
+TETHER_KEYCHAIN_SERVICE = "Tether account"
+ACCOUNT_ID_RE = re.compile(r"^[0-9a-f]{16}$")
+LOGIN_URL_RE = re.compile(r"https://[^\s\x07\x1b\"'<>]+")
+LOGIN_CODE_RE = re.compile(r"^[A-Za-z0-9_\-#.~]{8,2048}$")
+
+
+def claude_json_path():
+    d = os.environ.get("CLAUDE_CONFIG_DIR")
+    return os.path.join(os.path.abspath(os.path.expanduser(d)), ".claude.json") if d else CLAUDE_JSON
+
+
+def credentials_path():
+    return os.path.join(claude_config_dir(), ".credentials.json")
+
+
+def is_mac():
+    return platform.system() == "Darwin"
+
+
+def keychain_user():
+    return os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+
+
+def keychain_read(service, account):
+    out, _err, rc = run_cmd(["security", "find-generic-password", "-a", account, "-s", service, "-w"], timeout=10)
+    if rc != 0 or not out:
+        return None
+    return out.strip()
+
+
+def keychain_write(service, account, secret):
+    """Writes through `security -i` on stdin, so the secret never shows in the process list (-X: hex)."""
+    line = "add-generic-password -U -a %s -s %s -X %s\n" % (
+        shell_word(account), shell_word(service), secret.encode("utf-8").hex())
+    try:
+        p = subprocess.Popen(["security", "-i"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE)
+        _out, err = p.communicate(line.encode("utf-8"), timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        raise HelperError("Couldn't write to this Mac's keychain.")
+    if p.returncode != 0 or (err and b"error" in err.lower()):
+        raise HelperError("This Mac's keychain refused the change (it may be locked: unlock it on the Mac, "
+                          "or sign in to the Mac once). %s" % one_line(err.decode("utf-8", "replace"), 120))
+
+
+def keychain_delete(service, account):
+    run_cmd(["security", "delete-generic-password", "-a", account, "-s", service], timeout=10)
+
+
+def shell_word(s):
+    return '"%s"' % s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def uses_keychain():
+    """True when Claude Code here keeps its login in the macOS keychain (no credentials file)."""
+    return is_mac() and file_size(credentials_path()) <= 0 and not os.environ.get("CLAUDE_CONFIG_DIR")
+
+
+def read_live_credentials():
+    """Claude Code's current login, {"claudeAiOauth": {...}, ...}, or None."""
+    if uses_keychain():
+        raw = keychain_read(KEYCHAIN_SERVICE, keychain_user())
+        try:
+            data = json.loads(raw) if raw else None
+        except ValueError:
+            data = None
+    else:
+        data = read_json(credentials_path(), None)
+    if not isinstance(data, dict) or not isinstance(data.get("claudeAiOauth"), dict):
+        return None
+    if not data["claudeAiOauth"].get("refreshToken") and not data["claudeAiOauth"].get("accessToken"):
+        return None
+    return data
+
+
+def write_live_credentials(data):
+    if uses_keychain():
+        keychain_write(KEYCHAIN_SERVICE, keychain_user(), json.dumps(data, separators=(",", ":")))
+        return
+    path = credentials_path()
+    ensure_dir(os.path.dirname(path))
+    if not os.path.exists(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+        os.close(fd)
+    write_json_preserving(path, data)
+
+
+def read_oauth_account():
+    data = read_json(claude_json_path(), {}) or {}
+    acct = data.get("oauthAccount")
+    return acct if isinstance(acct, dict) else None
+
+
+def account_identity(creds, profile):
+    """(accountUuid, organizationUuid) of a login: the tokens say whose they are; the profile only counts when it
+    is the same account (or the tokens don't say, as with older Claude Code)."""
+    oauth = (creds or {}).get("claudeAiOauth") or {}
+    acct = oauth.get("accountUuid")
+    org = oauth.get("organizationUuid")
+    if profile and (not acct or profile.get("accountUuid") == acct):
+        acct = acct or profile.get("accountUuid")
+        org = org or profile.get("organizationUuid")
+    if not isinstance(acct, str) or not acct:
+        return None
+    return acct, org if isinstance(org, str) else ""
+
+
+def account_id(identity):
+    import hashlib
+    return hashlib.sha256(("%s/%s" % identity).encode("utf-8")).hexdigest()[:16]
+
+
+def read_accounts():
+    data = read_json(ACCOUNTS_PATH, None)
+    if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+        return {"version": 1, "accounts": {}}
+    return data
+
+
+def write_accounts(data):
+    ensure_dir(TETHER_DIR)
+    tmp = "%s.tmp%d" % (ACCOUNTS_PATH, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, ACCOUNTS_PATH)
+
+
+class accounts_lock(object):
+    """Serializes helpers that read-modify-write the accounts file or swap the live login."""
+
+    def __enter__(self):
+        import fcntl
+        ensure_dir(TETHER_DIR)
+        self.f = open(os.path.join(TETHER_DIR, "accounts.lock"), "a")
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+def stored_secret(entry, aid):
+    if entry.get("keychain"):
+        raw = keychain_read(TETHER_KEYCHAIN_SERVICE, aid)
+        try:
+            return json.loads(raw) if raw else None
+        except ValueError:
+            return None
+    c = entry.get("credentials")
+    return c if isinstance(c, dict) else None
+
+
+def profile_summary(profile, creds):
+    oauth = (creds or {}).get("claudeAiOauth") or {}
+    p = profile or {}
+    org_type = str(p.get("organizationType") or "")
+    plan = PLAN_NAMES.get(org_type) or p.get("planDisplayName")
+    if not plan and oauth.get("subscriptionType"):
+        plan = "Claude %s" % str(oauth["subscriptionType"]).capitalize()
+    return {
+        "email": p.get("emailAddress"),
+        "name": p.get("displayName") or p.get("fullName"),
+        "org": p.get("organizationName"),
+        "plan": plan,
+    }
+
+
+def sync_current_account(data=None):
+    """Saves the live login into the accounts file (new account, or fresher tokens of a known one). Returns
+    (data, current id or None). Call under accounts_lock."""
+    data = data or read_accounts()
+    creds = read_live_credentials()
+    if not creds:
+        return data, None
+    profile = read_oauth_account()
+    ident = account_identity(creds, profile)
+    if not ident:
+        return data, None
+    aid = account_id(ident)
+    accounts = data["accounts"]
+    entry = dict(accounts.get(aid) or {})
+    same_profile = profile and profile.get("accountUuid") == ident[0]
+    changed = not entry
+    if same_profile and entry.get("oauthAccount") != profile:
+        entry["oauthAccount"] = profile
+        entry.update(dict((k, v) for k, v in profile_summary(profile, creds).items() if v))
+        changed = True
+    elif not entry.get("plan"):
+        s = profile_summary(None, creds)
+        if s.get("plan"):
+            entry["plan"] = s["plan"]
+            changed = True
+    entry["accountUuid"], entry["organizationUuid"] = ident
+    if stored_secret(entry, aid) != creds:
+        if uses_keychain():
+            keychain_write(TETHER_KEYCHAIN_SERVICE, aid, json.dumps(creds, separators=(",", ":")))
+            entry["keychain"] = True
+            entry.pop("credentials", None)
+        else:
+            entry["credentials"] = creds
+            entry.pop("keychain", None)
+        entry["savedAt"] = now_ms()
+        changed = True
+    if not entry.get("addedAt"):
+        entry["addedAt"] = now_ms()
+    if data.get("current") != aid:
+        data["current"] = aid
+        entry["lastUsedAt"] = now_ms()
+        changed = True
+    accounts[aid] = entry
+    if changed:
+        write_accounts(data)
+    return data, aid
+
+
+def account_view(aid, entry, current):
+    # A keychain copy isn't read just to list it (each read is a `security` call).
+    secret = None if entry.get("keychain") else stored_secret(entry, aid)
+    oauth = (secret or {}).get("claudeAiOauth") or {}
+    expires = oauth.get("refreshTokenExpiresAt") if isinstance(oauth.get("refreshTokenExpiresAt"), (int, float)) else None
+    out = {
+        "id": aid,
+        "email": entry.get("email"),
+        "name": entry.get("name"),
+        "org": entry.get("org"),
+        "plan": entry.get("plan"),
+        "current": aid == current,
+        "lastUsedAt": entry.get("lastUsedAt"),
+    }
+    if expires:
+        out["signInExpiresAt"] = int(expires)
+        out["expired"] = aid != current and expires < now_ms()
+    return out
+
+
+def accounts_reply(data, current):
+    accounts = data.get("accounts") or {}
+    views = [account_view(aid, e, current) for aid, e in accounts.items()]
+    views.sort(key=lambda v: (not v["current"], (v.get("email") or "").lower()))
+    out = {"accounts": views, "current": current, "supported": True}
+    reason = accounts_unsupported()
+    if reason:
+        out.update({"supported": False, "reason": reason})
+    login = login_state()
+    if login and login.get("status") == "waiting":
+        out["login"] = {"url": login.get("url")}
+    return out
+
+
+def accounts_unsupported():
+    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        return "Claude Code on this machine signs in with CLAUDE_CODE_OAUTH_TOKEN, so its account can't be switched here."
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return "Claude Code on this machine uses ANTHROPIC_API_KEY, so its account can't be switched here."
+    return None
+
+
+def cmd_accounts(opts):
+    with accounts_lock():
+        data, current = sync_current_account()
+    emit(accounts_reply(data, current))
+
+
+def need_account_id(arg):
+    v = (arg or "").strip().lower()
+    if not ACCOUNT_ID_RE.match(v):
+        raise HelperError("That isn't an account id.")
+    return v
+
+
+def cmd_account_use(opts, arg):
+    aid = need_account_id(arg)
+    reason = accounts_unsupported()
+    if reason:
+        raise HelperError(reason)
+    with accounts_lock():
+        data, current = sync_current_account()
+        entry = data["accounts"].get(aid)
+        if not entry:
+            raise coded_error("Tether has no saved sign-in for that account on this machine.", "ENOACCOUNT")
+        if aid != current:
+            creds = stored_secret(entry, aid)
+            if not creds:
+                raise coded_error("The saved sign-in for %s is gone. Add the account again." % (
+                    entry.get("email") or "that account"), "ENOACCOUNT")
+            oauth = creds.get("claudeAiOauth") or {}
+            exp = oauth.get("refreshTokenExpiresAt")
+            if isinstance(exp, (int, float)) and exp < now_ms():
+                raise coded_error("The sign-in for %s has expired. Add the account again to sign in." % (
+                    entry.get("email") or "that account"), "EEXPIRED")
+            write_live_credentials(creds)
+            profile = entry.get("oauthAccount")
+            path = claude_json_path()
+            cj = read_json_object(path, path)
+            if isinstance(profile, dict):
+                cj["oauthAccount"] = profile
+            else:
+                cj.pop("oauthAccount", None)
+            write_json_preserving(path, cj)
+            entry["lastUsedAt"] = now_ms()
+            data["current"] = aid
+            write_accounts(data)
+            current = aid
+    emit(accounts_reply(data, current))
+
+
+def cmd_account_forget(opts, arg):
+    aid = need_account_id(arg)
+    with accounts_lock():
+        data, current = sync_current_account()
+        if aid == current:
+            raise HelperError("That account is the one Claude Code is signed in with. Switch to another one first.")
+        entry = data["accounts"].pop(aid, None)
+        if entry is not None:
+            if entry.get("keychain"):
+                keychain_delete(TETHER_KEYCHAIN_SERVICE, aid)
+            write_accounts(data)
+    emit(accounts_reply(data, current))
+
+
+# ── adding an account: `claude auth login` in a pty held by a detached worker ──
+
+def login_state():
+    st = read_json(LOGIN_STATE, None)
+    if not isinstance(st, dict):
+        return None
+    if st.get("status") in ("starting", "waiting", "signing_in") and not pid_alive(st.get("pid") or 0):
+        st["status"] = "failed"
+        st.setdefault("error", "The sign-in stopped.")
+    return st
+
+
+def write_login_state(st):
+    ensure_dir(LOGIN_DIR)
+    write_json_atomic(LOGIN_STATE, st)
+
+
+def stop_login():
+    st = read_json(LOGIN_STATE, None)
+    if isinstance(st, dict) and st.get("status") in ("starting", "waiting", "signing_in"):
+        for pid in (st.get("child"), st.get("pid")):
+            if isinstance(pid, int) and pid > 1:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+        st["status"] = "cancelled"
+        write_login_state(st)
+
+
+def login_output_error(text):
+    """The last thing `claude auth login` said that reads like a failure."""
+    lines = [l.strip() for l in ANSI_RE.sub("", text).replace("\r", "\n").split("\n") if l.strip()]
+    for l in reversed(lines):
+        if re.search(r"error|fail|invalid|expired|denied", l, re.I):
+            return one_line(l, 200)
+    return None
+
+
+def login_worker(argv, env):
+    """The detached worker: runs argv in a pty, records the sign-in URL, types the code the phone sends, and records
+    how it ended. Everything it learns goes to LOGIN_STATE."""
+    import pty
+    started = now_ms()
+    st = {"status": "starting", "pid": os.getpid(), "startedAt": started}
+    write_login_state(st)
+    try:
+        os.unlink(LOGIN_FIFO)
+    except OSError:
+        pass
+    os.mkfifo(LOGIN_FIFO, 0o600)
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execve(argv[0], argv, env)
+        finally:
+            os._exit(127)
+    st["child"] = pid
+    write_login_state(st)
+    fifo = os.open(LOGIN_FIFO, os.O_RDONLY | os.O_NONBLOCK)
+    # Keep a writer open ourselves so the fifo never reads as EOF between phone requests.
+    keep = os.open(LOGIN_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    out = ""
+    pending = b""
+    deadline = time.time() + LOGIN_TIMEOUT
+    exit_code = None
+    try:
+        while time.time() < deadline:
+            try:
+                r, _w, _x = select.select([fd, fifo], [], [], 1.0)
+            except (OSError, ValueError):
+                break
+            if fd in r:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    break
+                out = (out + chunk.decode("utf-8", "replace"))[-65536:]
+                if st["status"] == "starting":
+                    m = LOGIN_URL_RE.search(ANSI_RE.sub("", out))
+                    if m and re.search(r"paste code", out, re.I):
+                        st.update({"status": "waiting", "url": m.group(0)})
+                        write_login_state(st)
+            if fifo in r:
+                try:
+                    pending += os.read(fifo, 4096)
+                except OSError:
+                    pass
+                while b"\n" in pending:
+                    code, pending = pending.split(b"\n", 1)
+                    code = code.strip()
+                    if code and st["status"] == "waiting":
+                        os.write(fd, code + b"\r")
+                        st["status"] = "signing_in"
+                        write_login_state(st)
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+                break
+        if exit_code is None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+            # The pty closed or time ran out: give the child a moment to report how it ended.
+            for _ in range(20):
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1
+                    break
+                time.sleep(0.1)
+    finally:
+        for f in (fifo, keep, fd):
+            try:
+                os.close(f)
+            except OSError:
+                pass
+        try:
+            os.unlink(LOGIN_FIFO)
+        except OSError:
+            pass
+        try:
+            with open(LOGIN_LOG, "w", encoding="utf-8") as f:
+                f.write(ANSI_RE.sub("", out)[-8192:])
+        except (OSError, IOError):
+            pass
+    latest = read_json(LOGIN_STATE, {}) or {}
+    if latest.get("status") == "cancelled":
+        return
+    if exit_code == 0:
+        try:
+            with accounts_lock():
+                _data, current = sync_current_account()
+            st.update({"status": "done", "account": current})
+        except HelperError as e:
+            st.update({"status": "failed", "error": str(e)})
+    else:
+        timed_out = time.time() >= deadline
+        st.update({"status": "failed", "error": "The sign-in timed out. Start again." if timed_out else (
+            login_output_error(out) or "Claude Code didn't finish signing in.")})
+    st["endedAt"] = now_ms()
+    write_login_state(st)
+
+
+def cmd_account_login(opts):
+    """stdin {email?} -> {url}: starts `claude auth login` and returns the page to sign in on."""
+    req = read_request()
+    reason = accounts_unsupported()
+    if reason:
+        raise HelperError(reason)
+    path, login_path = resolve_claude(opts.get("claude"))
+    if not path:
+        raise HelperError("Claude Code was not found on this machine.")
+    with accounts_lock():
+        sync_current_account()  # the account being signed out of keeps its freshest tokens
+    stop_login()
+    argv = [path, "auth", "login", "--claudeai"]
+    email = req.get("email")
+    if isinstance(email, str) and re.match(r"^[^\s@]+@[^\s@]+$", email.strip()):
+        argv += ["--email", email.strip()]
+    env = claude_env(path, login_path)
+    # The sign-in happens in the phone's browser: don't open one on the machine.
+    for k in ("DISPLAY", "WAYLAND_DISPLAY"):
+        env.pop(k, None)
+    env["BROWSER"] = "true"
+    env.setdefault("TERM", "xterm-256color")
+    try:
+        os.unlink(LOGIN_STATE)
+    except OSError:
+        pass
+    run_detached(lambda: login_worker(argv, env))
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        st = login_state()
+        if st and st.get("status") == "waiting" and st.get("url"):
+            emit({"url": st["url"]})
+            return
+        if st and st.get("status") == "failed":
+            raise HelperError(st.get("error") or "Claude Code couldn't start signing in.")
+        time.sleep(0.2)
+    stop_login()
+    raise coded_error("Claude Code didn't offer a sign-in page in time.", "ETIMEOUT")
+
+
+def cmd_account_login_code(opts):
+    """stdin {code} -> the accounts reply once Claude Code has signed in with it (+ "added": id)."""
+    req = read_request()
+    code = (req.get("code") or "").strip() if isinstance(req.get("code"), str) else ""
+    if not LOGIN_CODE_RE.match(code):
+        raise HelperError("Paste the whole code the sign-in page shows.")
+    st = login_state()
+    if not st or st.get("status") != "waiting":
+        raise coded_error("The sign-in is no longer waiting for a code. Start again.", "ESTALE")
+    try:
+        w = os.open(LOGIN_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        raise coded_error("The sign-in is no longer waiting for a code. Start again.", "ESTALE")
+    try:
+        os.write(w, code.encode("utf-8") + b"\n")
+    finally:
+        os.close(w)
+    deadline = time.time() + LOGIN_CODE_WAIT
+    while time.time() < deadline:
+        st = login_state() or {}
+        if st.get("status") == "done":
+            with accounts_lock():
+                data, current = sync_current_account()
+            out = accounts_reply(data, current)
+            out["added"] = st.get("account") or current
+            emit(out)
+            return
+        if st.get("status") in ("failed", "cancelled"):
+            raise coded_error(st.get("error") or "Claude Code didn't sign in.", "ELOGIN")
+        time.sleep(0.25)
+    raise coded_error("Claude Code is still signing in. Check the account list in a moment.", "ETIMEOUT")
+
+
+def cmd_account_login_cancel(opts):
+    stop_login()
+    emit({"ok": True})
 
 
 # ───────────────────────────────────────── sessions: the one-session model (HELPER_VERSION 2) ─────────────────────────────────────────
@@ -7662,6 +8244,18 @@ def main(argv):
         cmd_models(opts)
     elif cmd == "daemon-status":
         cmd_daemon_status(opts)
+    elif cmd == "accounts":
+        cmd_accounts(opts)
+    elif cmd == "account-use":
+        cmd_account_use(opts, need())
+    elif cmd == "account-forget":
+        cmd_account_forget(opts, need())
+    elif cmd == "account-login":
+        cmd_account_login(opts)
+    elif cmd == "account-login-code":
+        cmd_account_login_code(opts)
+    elif cmd == "account-login-cancel":
+        cmd_account_login_cancel(opts)
     elif cmd == "model-guard":
         cmd_model_guard(pos)
     else:

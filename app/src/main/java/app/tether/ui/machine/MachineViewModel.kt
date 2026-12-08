@@ -80,6 +80,16 @@ class MachineViewModel(private val container: AppContainer, val connectionId: St
     private val messages = Channel<String>(Channel.BUFFERED)
     val events: Flow<String> = messages.receiveAsFlow()
 
+    /** Claude accounts kept on this machine (switch without signing in again). */
+    val accounts = AccountsController(
+        viewModelScope,
+        container.remote,
+        connectionId,
+        machineName = { container.connections.get(connectionId)?.name ?: "This machine" },
+        say = { messages.trySend(it) },
+        onChanged = { hub.accountChanged(connectionId) },
+    )
+
     val list = SessionListController(viewModelScope, hub, SessionFilter(machine = connectionId), onError = { messages.trySend(it) })
 
     private val listBits = combine(list.filter, list.pages, list.decisions, container.settings.settings.map { it.showTerminalSessions }, list.projectOrder) { f, p, d, t, o -> MachineList(f, p, d, t, o) }
@@ -104,6 +114,7 @@ class MachineViewModel(private val container: AppContainer, val connectionId: St
             // Opening a machine connects it again.
             hub.release(connectionId)
             loadProbe()
+            accounts.load()
             viewModelScope.launch {
                 attempt { hub.refresh(connectionId) }
                 list.resortProjects()
@@ -165,7 +176,7 @@ class MachineViewModel(private val container: AppContainer, val connectionId: St
                 list.resetPages()
                 list.resortProjects()
             }
-            listOf(loadProbe(), sessions).joinAll()
+            listOf(loadProbe(), accounts.load(), sessions).joinAll()
             val spent = System.currentTimeMillis() - t0
             if (spent < 650) delay(650 - spent)
             local.update { it.copy(refreshing = false, firstLoadDone = true) }

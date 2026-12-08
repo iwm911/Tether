@@ -116,6 +116,39 @@ data class ProbeResult(
     val opencodeVersion: String? = null,
 )
 
+// ───────────────────────────── Claude accounts on a machine ─────────────────────────────
+
+/** One Claude login Tether keeps on a machine (helper `accounts`). The id is opaque. */
+data class ClaudeAccount(
+    val id: String,
+    val email: String?,
+    val name: String? = null,
+    val org: String? = null,
+    val plan: String? = null,
+    /** The one Claude Code on that machine is signed in with now. */
+    val current: Boolean = false,
+    val lastUsedAt: Long? = null,
+    /** When the saved sign-in runs out (its refresh token), when known. */
+    val signInExpiresAt: Long? = null,
+    /** Ran out: switching to it needs a new sign-in. */
+    val expired: Boolean = false,
+) {
+    val label: String get() = email ?: name ?: "Claude account"
+}
+
+/** The accounts of one machine. [supported] false: Claude Code there signs in from an environment variable. */
+data class MachineAccounts(
+    val accounts: List<ClaudeAccount> = emptyList(),
+    val supported: Boolean = true,
+    val reason: String? = null,
+    /** Sign-in page of an "Add account" still waiting for its code. */
+    val pendingLoginUrl: String? = null,
+    /** Set by a finished "Add account": the account that was added. */
+    val added: String? = null,
+) {
+    val current: ClaudeAccount? get() = accounts.firstOrNull { it.current }
+}
+
 // ───────────────────────────── Claude sessions / projects on a machine ─────────────────────────────
 
 @Serializable
