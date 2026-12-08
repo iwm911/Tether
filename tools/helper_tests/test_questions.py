@@ -269,6 +269,9 @@ class PickerTui(object):
     def text(self, since=0):
         return "".join("".join(self.lines()).split())
 
+    def screen_text(self):
+        return self.text()
+
 
 class PressAnswersTest(unittest.TestCase):
     LAYOUT = (["Which layout?"], [["Alpha"], ["Beta"], ["Gamma"]], True)
@@ -467,6 +470,119 @@ class TabWalkTest(unittest.TestCase):
         self.assertTrue(h.claim_tab_walk("walkagent3", "k1"))
         self.assertFalse(h.claim_tab_walk("walkagent3", "k1"))
         self.assertTrue(h.claim_tab_walk("walkagent3", "k2"))
+
+
+class TypeSomethingTui(object):
+    """A multi-select question as 2.1.339 draws it: ↑ wraps from the first option to "Type something else", whose
+    footer offers "ctrl+g to edit in VS Code". Each move writes only the cells that changed, so the footer arrives
+    as "trl+g to editin VS Code" (its c and a space were already on the screen)."""
+
+    OPTS = ["Table", "List", "Prose"]
+
+    def __init__(self):
+        self.cur = 0
+        self.sent = []
+        self.buf = bytearray()
+        self.screen, self.screen_fed = h.Screen(ROWS, COLS), 0
+        import codecs
+        self.screen_dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self.buf.extend(("\x1b[2J\x1b[H" + "\r\n".join(self.draw()).rstrip()).encode("utf-8"))
+
+    def draw(self):
+        lines = ["  Ask  Color ✔   Format   Submit", "", "  Format?"]
+        for n, o in enumerate(self.OPTS + ["Type something else"]):
+            lines.append(("  ❯ " if n == self.cur else "    ") + "%d. [ ] %s" % (n + 1, o))
+        lines += ["       Next", ""]
+        if self.cur == len(self.OPTS):
+            lines.append("  ↑/↓ to navigate · Enter to confirm · ctrl+g to edit in VS Code · Esc to cancel")
+        else:
+            lines.append("  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel")
+        lines += [""] * (ROWS - len(lines))
+        return [l[:COLS].ljust(COLS) for l in lines[:ROWS]]
+
+    def send(self, data, wait=0.8):
+        self.sent.append(data)
+        before = self.draw()
+        if data == b"\x1b[A":
+            self.cur = (self.cur - 1) % (len(self.OPTS) + 1)
+        after = self.draw()
+        out = []
+        for r in range(ROWS):
+            for c in range(COLS):
+                if before[r][c] != after[r][c]:
+                    out.append("\x1b[%d;%dH%s" % (r + 1, c + 1, after[r][c]))
+        self.buf.extend("".join(out).encode("utf-8"))
+
+    def pump(self, seconds, until=None):
+        return until is None
+
+    def mark(self):
+        return len(self.buf)
+
+    text = h.DaemonTui.text
+    lines = h.DaemonTui.lines
+    screen_text = h.DaemonTui.screen_text
+
+
+class FocusTypeSomethingTest(unittest.TestCase):
+    def test_reaches_the_row_when_the_footer_is_repainted_in_pieces(self):
+        tui = TypeSomethingTui()
+        m = tui.mark()
+        h.focus_type_something(tui, 3)
+        self.assertEqual(tui.cur, 3)
+        self.assertEqual(tui.sent, [b"\x1b[A"])
+        self.assertNotIn("ctrl+gtoedit", tui.text(m))  # the raw output alone never says it
+
+    def test_already_on_the_row_presses_nothing(self):
+        tui = TypeSomethingTui()
+        tui.send(b"\x1b[A")
+        tui.sent = []
+        h.focus_type_something(tui, 3)
+        self.assertEqual(tui.sent, [])
+
+
+RULE = "─" * 120
+FOOT = "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel"
+
+
+class Screen339Test(unittest.TestCase):
+    """The question screens of 2.1.339, as captured: no arrows or boxes on the tab bar, no "Chat about this"."""
+
+    TWO = ["Earlier output", RULE, "  Ask  Color ✔   Format   Submit", "", "  Format?", "",
+           "  ❯ 1. [ ] Table", "           Table", "    2. [✔] List", "           List", "    3. [ ] Prose",
+           "           Prose", "    4. [ ] Type something else", "       Next", "",
+           "  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel"]
+    ONE = ["Earlier output", RULE, "  Ask · Pick", "", "  Which sides?", "", "  ❯ 1. [ ] North",
+           "           North side", "    2. [ ] South", "           South side", "    3. [ ] Type something else",
+           "       Submit", "", "  ↑/↓ to navigate · Space to toggle · Esc to cancel"]
+    SINGLE = ["Earlier output", RULE, "  Ask  Color   Format   Submit", "", "  Color?", "", "  ❯ 1. Red",
+              "       Red", "    2. Blue", "       Blue", "    3. Type something else", "", FOOT]
+    REVIEW = ["Earlier output", RULE, "  Ask  Color ✔   Format ✔   Submit", "", "  Color:   Red",
+              "  Format:  List", "", "  ❯ 1. Submit answers", "    2. Cancel", "", FOOT]
+
+    def test_tab_bar(self):
+        q = h.screen_question_shown(self.TWO)
+        self.assertEqual((q["question"], q["tabs"], q["multiSelect"]), ("Format?", ["Color", "Format"], True))
+        self.assertEqual([o["label"] for o in q["options"]], ["Table", "List", "Prose"])
+
+    def test_single_select_tab(self):
+        q = h.screen_question_shown(self.SINGLE)
+        self.assertEqual((q["question"], q["multiSelect"]), ("Color?", False))
+        self.assertEqual([o["label"] for o in q["options"]], ["Red", "Blue"])
+
+    def test_one_question_with_a_header(self):
+        q = h.screen_question_shown(self.ONE)
+        self.assertEqual((q["question"], q["tabs"]), ("Which sides?", ["Pick"]))
+        self.assertEqual([o["description"] for o in q["options"]], ["North side", "South side"])
+
+    def test_the_submit_review_is_no_question(self):
+        self.assertIsNone(h.parse_question_screen(self.REVIEW))
+        qs = [{"question": "Color?", "options": [{"label": "Red"}, {"label": "Blue"}]}]
+        self.assertEqual(h.question_on(self.REVIEW, qs), (None, None))
+
+    def test_a_line_saying_ask_is_no_tab_bar(self):
+        self.assertIsNone(h.question_bar("  Ask the user what to do next"))
+        self.assertIsNone(h.question_bar("Ask"))
 
 
 if __name__ == "__main__":

@@ -1320,9 +1320,14 @@ def screen_question_shown(lines):
     "Chat about this" row under it (a permission prompt has numbered options too, never that row). The row is
     numbered in the plain list and bare when the options have previews (2.1.332 draws those side by side)."""
     q = parse_question_screen(lines) if lines else None
-    if not q or not any(CHAT_ROW_RE.match(l) for l in lines):
+    if not q:
         return None
-    return q
+    # 2.1.339 has no "Chat about this": its tab bar (or "Ask · header") and "Type something else" row tell instead
+    for l in lines:
+        m = OPTION_RE.match(l)
+        if CHAT_ROW_RE.match(l) or question_bar(l) is not None or (m and is_type_something(m.group(3))):
+            return q
+    return None
 
 
 def question_in(shown, qs):
@@ -1521,6 +1526,32 @@ class Screen(object):
 
 OPTION_RE = re.compile(r"^\s*(?:\u276f\s*)?(\d+)\.\s+(\[[ \u2714xX]\]\s*)?(.*\S)\s*$")
 CHAT_ROW_RE = re.compile(r"^\s*(?:\u276f\s*)?(?:\d+\.\s+)?Chat about this\s*$", re.I)
+# 2.1.339 draws the tab bar as "Ask  Color \u2714   Format   Submit" (no arrows, no boxes), and one question's header
+# as "Ask \u00b7 Pick" with no tabs.
+ASK_BAR_RE = re.compile(u"^\\s*Ask(?:\\s{2,}(.*\\S)\\s{2,}Submit(?:\\s+[\u2714\u2713])?|\\s+\u00b7\\s+(.*\\S))\\s*$")
+TAB_MARKS = u" \u2714\u2713\u2610\u2612\u2611"
+
+
+def question_bar(line):
+    """The tab names on a question's tab bar line, or None when the line is no tab bar. One question drawn with a
+    header and no tabs (2.1.339 "Ask \u00b7 Pick") gives [header]."""
+    if "Submit" in line and ("\u2190" in line or "\u2192" in line):
+        inner = line.replace("\u2190", "").replace("\u2192", "")
+        return [t.strip() for t in re.split(r"[\u2610\u2612\u2714\u2611\u25a1\u25a0]", inner)
+                if t.strip() and t.strip() != "Submit"]
+    m = ASK_BAR_RE.match(line)
+    if not m:
+        return None
+    if m.group(2):
+        return [m.group(2).strip()]
+    return [t.strip(TAB_MARKS) for t in re.split(r"\s{2,}", m.group(1)) if t.strip(TAB_MARKS)]
+
+
+def is_type_something(label):
+    """The row for a typed answer: "Type something." (2.1.33x), "Type something else" (2.1.339)."""
+    return (label or "").strip().lower().startswith("type something")
+
+
 PREVIEW_BOX_RE = re.compile(r"\s{2}([\u250c\u256d])\u2500")
 
 
@@ -1541,10 +1572,9 @@ def parse_question_screen(lines):
     tabs = []
     tab_i = None
     for i, l in enumerate(lines):
-        if "Submit" in l and ("\u2190" in l or "\u2192" in l):
-            tab_i = i
-            inner = l.replace("\u2190", "").replace("\u2192", "")
-            tabs = [t.strip() for t in re.split(r"[\u2610\u2612\u2714\u2611\u25a1\u25a0]", inner) if t.strip() and t.strip() != "Submit"]
+        bar = question_bar(l)
+        if bar is not None:
+            tab_i, tabs = i, bar
     # The question UI sits below the tab bar (several questions) or below the last rule line.
     region = tab_i + 1 if tab_i is not None else 0
     if tab_i is None:
@@ -1597,8 +1627,8 @@ def parse_question_screen(lines):
             label, desc = " ".join([label] + desc), []
         options.append({"label": label, "description": " ".join(desc)})
         i = j
-    if not qtext or not options:
-        return None
+    if not qtext or not options or options[0]["label"] == "Submit answers":
+        return None  # the Submit review: the answers so far over "1. Submit answers / 2. Cancel"
     return {"question": qtext, "options": options, "multiSelect": multi, "tabs": tabs}
 
 
@@ -1684,7 +1714,7 @@ def current_question(text, qs):
     bar = text.rfind(u"Submit→")
     if bar >= 0:
         text = text[bar:]  # the question sits below the tab bar; what is above may quote every question
-    if "Readytosubmityouranswers?" in text or "Reviewyouranswers" in text:
+    if "Readytosubmityouranswers?" in text or "Reviewyouranswers" in text or "1.Submitanswers2.Cancel" in text:
         return None, None  # the Submit review lists the questions and their answers
     best, best_score = None, 0.0
     for i, q in enumerate(qs):
@@ -6910,11 +6940,15 @@ def question_plan(questions, answers):
 
 def focus_type_something(tui, opts_n):
     """Moves a multi-select question's cursor onto its "Type something" row. Digits only toggle there, and
-    ↑/↓ wrap through the option rows, so press ↑ until the footer offers the row's editor ("ctrl+g to edit")."""
-    for _ in range(opts_n + 1):
-        m = tui.mark()
-        tui.send(b"\x1b[A", 0.6)
-        if "ctrl+gtoedit" in tui.text(m):
+    ↑/↓ wrap through the option rows, so press ↑ until the footer offers the row's editor ("ctrl+g to edit").
+    Read off the rendered screen, not the raw output: the TUI redraws only the cells that changed, so the footer's
+    text arrives with holes ("trl+g to edit" when the c was already there, 2.1.339)."""
+    there = lambda t: "ctrl+gtoedit" in t.screen_text()  # noqa: E731
+    for _ in range(opts_n + 2):
+        if there(tui):
+            return
+        tui.send(b"\x1b[A", 0.3)
+        if there(tui) or tui.pump(1.0, until=there):
             return
     raise HelperError("Couldn't reach the typed answer on the machine's screen.")
 
@@ -6925,7 +6959,7 @@ def preview_layout(lines):
     rows = [l.strip() for l in lines if l.strip()]
     if any("n to add notes" in l for l in rows[-4:]):  # the key hints at the bottom
         return True
-    bar = max([i for i, l in enumerate(lines) if "Submit" in l and (u"←" in l or u"→" in l)] or [-1])
+    bar = max([i for i, l in enumerate(lines) if question_bar(l) is not None] or [-1])
     first = next((i for i, l in enumerate(lines) if i > bar and l.lstrip().startswith(u"❯") and OPTION_RE.match(l)), None)
     return first is not None and preview_column(lines, first) is not None
 
@@ -7001,8 +7035,14 @@ def press_answers(tui, qs, questions, plan):
         tui.qcur = i + 1 if i + 1 < len(plan) else None
     if len(questions) > 1 or any(k in ("multi", "multi_other") for k, _n, _v in plan):
         for _ in range(3):
-            if "Submitanswers" in tui.text(max(0, tui.mark() - 6000)):
+            lines = tui.lines()
+            if "Submitanswers" in re.sub(r"\s+", "", "\n".join(lines)):
                 tui.send(b"1", 1.0)
+                break
+            if prompt_box_text(lines) is not None:
+                break  # the questions are answered and gone
+            if cursor_row(lines) == "Submit":
+                tui.send(b"\r", 1.0)  # one multi-select question (2.1.339): → lands on its own Submit row
                 break
             tui.send(b"\x1b[C", 0.9)
     return None
