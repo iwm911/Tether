@@ -6910,11 +6910,15 @@ def question_plan(questions, answers):
 
 def focus_type_something(tui, opts_n):
     """Moves a multi-select question's cursor onto its "Type something" row. Digits only toggle there, and
-    ↑/↓ wrap through the option rows, so press ↑ until the footer offers the row's editor ("ctrl+g to edit")."""
-    for _ in range(opts_n + 1):
-        m = tui.mark()
-        tui.send(b"\x1b[A", 0.6)
-        if "ctrl+gtoedit" in tui.text(m):
+    ↑/↓ wrap through the option rows, so press ↑ until the footer offers the row's editor ("ctrl+g to edit").
+    Read off the rendered screen, not the raw output: the TUI redraws only the cells that changed, so the footer's
+    text arrives with holes ("trl+g to edit" when the c was already there, 2.1.339)."""
+    there = lambda t: "ctrl+gtoedit" in t.screen_text()  # noqa: E731
+    for _ in range(opts_n + 2):
+        if there(tui):
+            return
+        tui.send(b"\x1b[A", 0.3)
+        if there(tui) or tui.pump(1.0, until=there):
             return
     raise HelperError("Couldn't reach the typed answer on the machine's screen.")
 
@@ -7001,7 +7005,7 @@ def press_answers(tui, qs, questions, plan):
         tui.qcur = i + 1 if i + 1 < len(plan) else None
     if len(questions) > 1 or any(k in ("multi", "multi_other") for k, _n, _v in plan):
         for _ in range(3):
-            if "Submitanswers" in tui.text(max(0, tui.mark() - 6000)):
+            if "Submitanswers" in tui.screen_text():
                 tui.send(b"1", 1.0)
                 break
             tui.send(b"\x1b[C", 0.9)
