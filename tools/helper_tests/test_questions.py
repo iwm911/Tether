@@ -541,5 +541,49 @@ class FocusTypeSomethingTest(unittest.TestCase):
         self.assertEqual(tui.sent, [])
 
 
+RULE = "─" * 120
+FOOT = "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel"
+
+
+class Screen339Test(unittest.TestCase):
+    """The question screens of 2.1.339, as captured: no arrows or boxes on the tab bar, no "Chat about this"."""
+
+    TWO = ["Earlier output", RULE, "  Ask  Color ✔   Format   Submit", "", "  Format?", "",
+           "  ❯ 1. [ ] Table", "           Table", "    2. [✔] List", "           List", "    3. [ ] Prose",
+           "           Prose", "    4. [ ] Type something else", "       Next", "",
+           "  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel"]
+    ONE = ["Earlier output", RULE, "  Ask · Pick", "", "  Which sides?", "", "  ❯ 1. [ ] North",
+           "           North side", "    2. [ ] South", "           South side", "    3. [ ] Type something else",
+           "       Submit", "", "  ↑/↓ to navigate · Space to toggle · Esc to cancel"]
+    SINGLE = ["Earlier output", RULE, "  Ask  Color   Format   Submit", "", "  Color?", "", "  ❯ 1. Red",
+              "       Red", "    2. Blue", "       Blue", "    3. Type something else", "", FOOT]
+    REVIEW = ["Earlier output", RULE, "  Ask  Color ✔   Format ✔   Submit", "", "  Color:   Red",
+              "  Format:  List", "", "  ❯ 1. Submit answers", "    2. Cancel", "", FOOT]
+
+    def test_tab_bar(self):
+        q = h.screen_question_shown(self.TWO)
+        self.assertEqual((q["question"], q["tabs"], q["multiSelect"]), ("Format?", ["Color", "Format"], True))
+        self.assertEqual([o["label"] for o in q["options"]], ["Table", "List", "Prose"])
+
+    def test_single_select_tab(self):
+        q = h.screen_question_shown(self.SINGLE)
+        self.assertEqual((q["question"], q["multiSelect"]), ("Color?", False))
+        self.assertEqual([o["label"] for o in q["options"]], ["Red", "Blue"])
+
+    def test_one_question_with_a_header(self):
+        q = h.screen_question_shown(self.ONE)
+        self.assertEqual((q["question"], q["tabs"]), ("Which sides?", ["Pick"]))
+        self.assertEqual([o["description"] for o in q["options"]], ["North side", "South side"])
+
+    def test_the_submit_review_is_no_question(self):
+        self.assertIsNone(h.parse_question_screen(self.REVIEW))
+        qs = [{"question": "Color?", "options": [{"label": "Red"}, {"label": "Blue"}]}]
+        self.assertEqual(h.question_on(self.REVIEW, qs), (None, None))
+
+    def test_a_line_saying_ask_is_no_tab_bar(self):
+        self.assertIsNone(h.question_bar("  Ask the user what to do next"))
+        self.assertIsNone(h.question_bar("Ask"))
+
+
 if __name__ == "__main__":
     unittest.main()
