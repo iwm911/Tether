@@ -43,6 +43,7 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Dns
@@ -144,6 +145,8 @@ fun MachineScreen(
     val container = LocalAppContainer.current
     val vm: MachineViewModel = viewModel(key = "machine:$connectionId") { MachineViewModel(container, connectionId) }
     val state by vm.state.collectAsStateWithLifecycle()
+    val accounts by vm.accounts.state.collectAsStateWithLifecycle()
+    var accountsOpen by rememberSaveable { mutableStateOf(false) }
     val conn = state.connection
 
     if (conn == null) {
@@ -189,6 +192,7 @@ fun MachineScreen(
                 onRefresh = { vm.refresh() },
                 onDisconnect = { haptics.tick(); vm.disconnect() },
                 canDisconnect = state.link is LinkState.Connected || state.link == LinkState.Connecting,
+                onAccounts = if (accounts.data?.supported == true) ({ accountsOpen = true; vm.accounts.load() }) else null,
             )
         },
         snackbarHost = {
@@ -227,6 +231,8 @@ fun MachineScreen(
                         probe = state.probe,
                         onRetryProbe = { vm.loadProbe() },
                         onNewSession = newHere,
+                        accounts = accounts,
+                        onAccounts = { haptics.tick(); accountsOpen = true; vm.accounts.load() },
                         modifier = Modifier.padding(horizontal = Space.gutter, vertical = Space.sm),
                     )
                 }
@@ -295,9 +301,23 @@ fun MachineScreen(
             }
         }
     }
+
+    if (accountsOpen) {
+        AccountsSheet(
+            ui = accounts,
+            machineName = conn.name,
+            controller = vm.accounts,
+            onDismiss = {
+                accountsOpen = false
+                // Leaving mid sign-in keeps it on the machine; the sheet offers to finish it next time.
+                if (accounts.login is AccountLogin.Failed) vm.accounts.dismissLogin()
+            },
+        )
+    }
 }
 
 // ───────────────────────────── Top bar ─────────────────────────────
+
 
 @Composable
 private fun MachineTopBar(
@@ -310,6 +330,7 @@ private fun MachineTopBar(
     onRefresh: () -> Unit,
     onDisconnect: () -> Unit,
     canDisconnect: Boolean,
+    onAccounts: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     val titleAlpha by animateFloatAsState(if (titleVisible) 1f else 0f, label = "titleAlpha")
@@ -338,6 +359,13 @@ private fun MachineTopBar(
                     leadingIcon = { Icon(Icons.Rounded.Edit, null) },
                     onClick = { menu = false; onEdit() },
                 )
+                if (onAccounts != null) {
+                    DropdownMenuItem(
+                        text = { Text("Switch Claude account") },
+                        leadingIcon = { Icon(Icons.Rounded.AccountCircle, null) },
+                        onClick = { menu = false; onAccounts() },
+                    )
+                }
                 DropdownMenuItem(
                     text = { Text("Refresh") },
                     leadingIcon = { Icon(Icons.Rounded.Refresh, null) },
@@ -364,6 +392,8 @@ private fun MachineHeaderCard(
     probe: Loadable<ProbeResult>,
     onRetryProbe: () -> Unit,
     onNewSession: () -> Unit,
+    accounts: AccountsUi,
+    onAccounts: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val look = linkLook(link, error ?: (probe as? Loadable.Failed)?.message)
@@ -416,6 +446,10 @@ private fun MachineHeaderCard(
                     Spacer(Modifier.width(Space.md))
                     InfoCell(label = "Python", value = result.pythonVersion ?: "Not found", loading = false, modifier = Modifier.weight(1f))
                 }
+            }
+            if (accounts.data != null) {
+                Spacer(Modifier.height(Space.md))
+                AccountLine(accounts, onClick = onAccounts)
             }
             val problem = result?.problem
             AnimatedVisibility(visible = problem != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {

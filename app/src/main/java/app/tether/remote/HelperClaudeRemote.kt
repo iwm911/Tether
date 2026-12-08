@@ -6,6 +6,7 @@ import app.tether.core.ConnectionRepository
 import app.tether.core.DirListing
 import app.tether.core.ExecResult
 import app.tether.core.ProbeResult
+import app.tether.core.MachineAccounts
 import app.tether.core.ModelOption
 import app.tether.core.SlashCommand
 import app.tether.core.ProjectSummary
@@ -240,6 +241,36 @@ class HelperClaudeRemote internal constructor(
     override suspend fun listBackendCommands(connectionId: String, cwd: String, backend: String): List<SlashCommand> {
         val out = helper(connectionId, listOf("commands", "--backend", backend, "--cwd", cwd), timeoutMs = 30_000)
         return decode(out, "command list") { parseSlashCommands(RemoteJson.parseObject(it)?.arr("commands")) }
+    }
+
+    // ═══════════════════════════════════════ Claude accounts ═══════════════════════════════════════
+
+    private fun accountsOf(out: String): MachineAccounts =
+        decode(out, "account list") { parseMachineAccounts(RemoteJson.parseObject(it) ?: throw IOException("not an object")) }
+
+    override suspend fun accounts(connectionId: String): MachineAccounts =
+        accountsOf(helper(connectionId, claudeArgs(connectionId) + "accounts"))
+
+    override suspend fun useAccount(connectionId: String, accountId: String): MachineAccounts =
+        accountsOf(helper(connectionId, claudeArgs(connectionId) + listOf("account-use", accountId)))
+
+    override suspend fun forgetAccount(connectionId: String, accountId: String): MachineAccounts =
+        accountsOf(helper(connectionId, claudeArgs(connectionId) + listOf("account-forget", accountId)))
+
+    override suspend fun startAccountLogin(connectionId: String, email: String?): String {
+        val req = kotlinx.serialization.json.buildJsonObject { if (!email.isNullOrBlank()) put("email", kotlinx.serialization.json.JsonPrimitive(email.trim())) }
+        val out = helper(connectionId, claudeArgs(connectionId) + "account-login", body(req.toString()), timeoutMs = 60_000)
+        return decode(out, "sign-in page") { RemoteJson.parseObject(it)?.str("url") ?: throw IOException("no url") }
+    }
+
+    override suspend fun finishAccountLogin(connectionId: String, code: String): MachineAccounts {
+        val req = kotlinx.serialization.json.buildJsonObject { put("code", kotlinx.serialization.json.JsonPrimitive(code.trim())) }
+        // The helper waits up to 90 s for Claude Code to finish signing in.
+        return accountsOf(helper(connectionId, claudeArgs(connectionId) + "account-login-code", body(req.toString()), timeoutMs = 120_000))
+    }
+
+    override suspend fun cancelAccountLogin(connectionId: String) {
+        helper(connectionId, claudeArgs(connectionId) + "account-login-cancel")
     }
 
     // ═══════════════════════════════════════ SessionRemote (one-session model) ═══════════════════════════════════════

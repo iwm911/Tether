@@ -1,5 +1,7 @@
 package app.tether.remote
 
+import app.tether.core.ClaudeAccount
+import app.tether.core.MachineAccounts
 import app.tether.core.ModelOption
 import app.tether.core.SlashCommand
 import kotlinx.serialization.json.Json
@@ -134,6 +136,32 @@ internal fun parseModelOptions(arr: JsonArray?): List<ModelOption> = arr?.mapNot
         resolvedModel = mo.str("resolvedModel")?.takeIf { it.isNotBlank() },
     )
 }.orEmpty().distinctBy { it.value }
+
+/** The helper's accounts reply (`accounts`, `account-use`, `account-forget`, `account-login-code`). */
+internal fun parseMachineAccounts(o: JsonObject): MachineAccounts {
+    val list = o.arr("accounts") ?: throw java.io.IOException("no accounts")
+    return MachineAccounts(
+        accounts = list.mapNotNull { a ->
+            val ao = a as? JsonObject ?: return@mapNotNull null
+            val id = ao.str("id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            ClaudeAccount(
+                id = id,
+                email = ao.str("email")?.takeIf { it.isNotBlank() },
+                name = ao.str("name")?.takeIf { it.isNotBlank() },
+                org = ao.str("org")?.takeIf { it.isNotBlank() },
+                plan = ao.str("plan")?.takeIf { it.isNotBlank() },
+                current = ao.bool("current") == true,
+                lastUsedAt = ao.long("lastUsedAt"),
+                signInExpiresAt = ao.long("signInExpiresAt"),
+                expired = ao.bool("expired") == true,
+            )
+        },
+        supported = o.bool("supported") != false,
+        reason = o.str("reason"),
+        pendingLoginUrl = o.obj("login")?.str("url"),
+        added = o.str("added"),
+    )
+}
 
 internal fun projectNameOf(path: String): String = path.trimEnd('/').substringAfterLast('/').ifEmpty { "/" }
 

@@ -153,6 +153,19 @@ interface ClaudeRemote {
     suspend fun listDir(connectionId: String, path: String?): DirListing
     /** Slash commands Claude Code offers in [cwd] (built-ins, custom commands, skills, plugins, MCP prompts). */
     suspend fun listCommands(connectionId: String, cwd: String): List<SlashCommand> = emptyList()
+
+    /**
+     * The Claude accounts Tether keeps for this machine (saving the one Claude Code is signed in with first).
+     * Switching puts a saved sign-in back in Claude Code's place, so no new sign-in is needed.
+     */
+    suspend fun accounts(connectionId: String): MachineAccounts = throw UnsupportedOperationException("accounts")
+    suspend fun useAccount(connectionId: String, accountId: String): MachineAccounts = throw UnsupportedOperationException("accounts")
+    suspend fun forgetAccount(connectionId: String, accountId: String): MachineAccounts = throw UnsupportedOperationException("accounts")
+    /** Starts `claude auth login` on the machine; returns the sign-in page to open on the phone. */
+    suspend fun startAccountLogin(connectionId: String, email: String? = null): String = throw UnsupportedOperationException("accounts")
+    /** Gives Claude Code the code the sign-in page showed; the new account is current afterwards. */
+    suspend fun finishAccountLogin(connectionId: String, code: String): MachineAccounts = throw UnsupportedOperationException("accounts")
+    suspend fun cancelAccountLogin(connectionId: String) {}
 }
 
 // ───────────────────────────── One-session model (Claude Code daemon) ─────────────────────────────
@@ -274,6 +287,9 @@ interface SessionHub {
 
     /** Claude Code's `/model` choices on a machine (cached; empty when unavailable: show [FallbackModels]). */
     suspend fun models(connectionId: String): List<ModelOption> = emptyList()
+
+    /** Forgets what was cached for a machine's Claude account (its `/model` list) after the account changed. */
+    fun accountChanged(connectionId: String) {}
 
     /** [models] / [slashCommands] of the agent [backend] (null = Claude Code). */
     suspend fun models(connectionId: String, backend: String?): List<ModelOption> =

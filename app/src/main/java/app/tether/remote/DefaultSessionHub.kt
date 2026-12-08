@@ -357,6 +357,10 @@ class DefaultSessionHub(
         return remote.listModels(connectionId).also { if (it.isNotEmpty()) modelCache[connectionId] = it }
     }
 
+    override fun accountChanged(connectionId: String) {
+        modelCache.remove(connectionId)
+    }
+
     private val backendModelCache = ConcurrentHashMap<Pair<String, String>, List<ModelOption>>()
     private val backendCommandCache = ConcurrentHashMap<Triple<String, String, String>, List<SlashCommand>>()
 

@@ -157,6 +157,9 @@ It checks in the background about twice a day and sends a notification when a ne
   unlock, and Allow / Deny / Reply only work on an unlocked phone.
 - 🔗 **Links from Claude's output are filtered.** Only web and email links open, after showing you
   the real address.
+- 🗝️ **Saved Claude accounts stay on their machine.** The sign-ins Tether keeps for switching live
+  in `~/.tether/accounts.json` (readable only by you, like Claude Code's own credentials file; in the
+  keychain on a Mac). They never reach the phone.
 - 🛡️ **Host keys are pinned.** If a server's key changes, you get a loud warning before connecting.
 - 👆 **Optional app lock** with fingerprint, face or screen lock.
 - ✋ **Claude Code's permission rules still apply.** Tether passes your approvals through; it never
@@ -192,6 +195,9 @@ Found a security issue? Please report it
   you can open read-only, background tasks, and messages to and from other sessions.
 - **Terminal sessions too.** A `claude` session open in a terminal on the computer is listed with its
   live transcript; type `/bg` there to continue it from the phone.
+- **Switch Claude accounts per machine.** Each machine remembers every account it has been signed in
+  with; pick another one and Claude Code there uses it, with no new sign-in. Add an account from the
+  phone: open the sign-in page, paste the code.
 - **Built for mobile networks.** SSH keepalives, instant reconnect on network changes, optional
   foreground service so approvals keep arriving.
 - **Native design.** Jetpack Compose + Material 3, dark and light themes, dynamic colour, haptics.
