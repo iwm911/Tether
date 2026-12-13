@@ -784,7 +784,7 @@ private fun ModelSheet(options: List<ModelOption>, current: String?, onPick: (Mo
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = Space.lg)) {
-            SheetTitle("Model", "Applies from Claude's next message.")
+            SheetTitle("Model", "Applies from ${LocalAgentName.current}'s next message.")
             val selectedIndex = selectedModelIndex(options, current)
             options.forEachIndexed { i, opt ->
                 val selected = i == selectedIndex

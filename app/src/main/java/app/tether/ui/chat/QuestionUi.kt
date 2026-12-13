@@ -171,7 +171,7 @@ internal fun QuestionBody(
     }
 }
 
-/** Who asks in the question panel: "Claude", or "opencode" in an opencode session. */
+/** Who asks in the question panel: "Claude", or the agent of another agent's session. */
 internal val LocalAgentName = staticCompositionLocalOf { "Claude" }
 
 @Composable

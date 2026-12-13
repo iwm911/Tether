@@ -59,6 +59,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 inputJson = intent.getStringExtra(Notifications.EXTRA_INPUT) ?: "{}",
             ),
             waitingFor = null,
+            backend = intent.getStringExtra(Notifications.EXTRA_BACKEND),
         )
         val machine = container.connections.get(ref.connectionId)?.name
         if (context.getSystemService(KeyguardManager::class.java)?.isDeviceLocked != false) {

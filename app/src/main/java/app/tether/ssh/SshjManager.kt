@@ -312,6 +312,7 @@ class SshjManager(
                 val found = listOfNotNull(
                     probe.claudeVersion?.let { "Claude Code $it" },
                     probe.opencodeVersion?.let { "opencode $it" },
+                    probe.grokVersion?.let { "Grok $it" },
                 ).joinToString(" · ")
                 report(TestStep.CLAUDE, true, detail = (if (probe.claudePath != null) "$found · ${probe.claudePath}" else found).trim())
                 step = TestStep.READY
@@ -749,9 +750,11 @@ class SshjManager(
         val claudeVersion = versionLine?.let { VERSION.find(it)?.value ?: it }
         val python = values["PY"]?.takeIf { it.startsWith("Python", ignoreCase = true) }
         val opencode = values["OCVER"]?.takeIf { it.isNotBlank() }
+        // Other programs are called grok too: only an answer like "grok 1.0.112 (…)" counts.
+        val grok = values["GROKVER"]?.let { GROK_VERSION.find(it)?.groupValues?.get(1) }
         val problem = when {
-            // A machine with only opencode is fine: its sessions don't need Claude Code.
-            (claudePath == null || claudeVersion == null) && opencode == null -> "Claude Code isn't installed on this machine (or not on PATH)"
+            // A machine with only opencode or Grok is fine: their sessions don't need Claude Code.
+            (claudePath == null || claudeVersion == null) && opencode == null && grok == null -> "Claude Code isn't installed on this machine (or not on PATH)"
             python == null -> "python3 is required on the machine"
             else -> null
         }
@@ -765,6 +768,7 @@ class SshjManager(
             helperReady = values["HELPER"] == "1",
             problem = problem,
             opencodeVersion = opencode,
+            grokVersion = grok,
         )
     }
 
@@ -811,6 +815,7 @@ class SshjManager(
         private const val LATENCY_REFRESH_MS = 30_000L
 
         private val VERSION = Regex("\\d+\\.\\d+\\.\\d+[0-9A-Za-z.+-]*")
+        private val GROK_VERSION = Regex("^grok\\s+(\\d+\\.\\S+)")
         private val PUBLIC_KEY_LINE = Regex("^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-[a-z0-9]+|sk-[A-Za-z0-9@.-]+)\\s+[A-Za-z0-9+/]+={0,3}(\\s+.*)?$")
 
         /** Idempotent authorized_keys append; the key arrives on stdin (never interpolated). No single quotes inside. */
@@ -852,6 +857,12 @@ class SshjManager(
             if [ -f "${'$'}HOME/.tether/bin/tether_helper.py" ]; then printf 'HELPER=1\n'; fi
             OCS="${'$'}{XDG_STATE_HOME:-${'$'}HOME/.local/state}/opencode/service.json"
             if [ -f "${'$'}OCS" ]; then printf 'OCVER=%s\n' "${'$'}(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "${'$'}OCS" | head -n 1)"; fi
+            GH="${'$'}{GROK_HOME:-${'$'}HOME/.grok}"
+            if [ -d "${'$'}GH" ]; then
+              for g in "${'$'}(command -v grok 2>/dev/null)" "${'$'}GH/bin/grok" "${'$'}HOME/.local/bin/grok" /usr/local/bin/grok /opt/homebrew/bin/grok; do
+                if [ -x "${'$'}g" ]; then printf 'GROKVER=%s\n' "${'$'}("${'$'}g" --version 2>/dev/null </dev/null | head -n 1)"; break; fi
+              done
+            fi
             exit 0
         """.trimIndent() + "\n"
 

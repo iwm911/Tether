@@ -211,7 +211,7 @@ fun NewAgentScreen(
                     .padding(horizontal = Space.gutter),
                 verticalArrangement = Arrangement.spacedBy(Space.md),
             ) {
-                PromptHero(agent = if (state.opencode) "opencode" else "Claude") {
+                PromptHero(agent = Backends.agentName(state.backend)) {
                     PromptStep(
                         vm = vm,
                         state = state,
@@ -219,7 +219,7 @@ fun NewAgentScreen(
                         onDictate = {
                             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "What should Claude do?")
+                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "What should ${Backends.agentName(state.backend)} do?")
                             try {
                                 voiceLauncher.launch(intent)
                             } catch (_: ActivityNotFoundException) {
@@ -246,9 +246,9 @@ fun NewAgentScreen(
                                 }
                             }
                         }
-                        if (state.offersOpencode) {
+                        if (state.otherAgents.isNotEmpty()) {
                             Spacer(Modifier.height(Space.lg))
-                            AgentStep(opencode = state.opencode, onSelect = { haptics.tick(); vm.selectBackend(it) })
+                            AgentStep(state.otherAgents, selected = state.backend, onSelect = { haptics.tick(); vm.selectBackend(it) })
                         }
                         if (state.connectionId != null) {
                             Spacer(Modifier.height(Space.lg))
@@ -263,13 +263,13 @@ fun NewAgentScreen(
                 }
 
                 StepCard(3, "Model", summary = null) {
-                    ModelStep(selected = state.model, models = machineModels, opencode = state.opencode, onSelect = { vm.selectModel(it) })
+                    ModelStep(selected = state.model, models = machineModels, backend = state.backend, onSelect = { vm.selectModel(it) })
                 }
 
                 StepCard(4, "Permissions", summary = null) {
                     ModeStep(
                         selected = state.mode,
-                        modes = if (state.opencode) OpencodeModes else PermissionMode.entries,
+                        modes = modesOf(state.backend),
                         onSelect = { m ->
                             if (m == PermissionMode.BYPASS && state.mode != PermissionMode.BYPASS) confirmBypass = true
                             else { haptics.tick(); vm.selectMode(m) }
@@ -368,7 +368,7 @@ fun NewAgentScreen(
             title = { Text("Skip every permission prompt?") },
             text = {
                 Text(
-                    "In Bypass mode Claude runs commands and edits files on ${conn?.name ?: "this machine"} without asking you first. " +
+                    "In Bypass mode ${Backends.agentName(state.backend)} runs commands and edits files on ${conn?.name ?: "this machine"} without asking you first. " +
                         "Only use it in a sandbox or a repository you can easily restore.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -614,31 +614,32 @@ internal fun newAgentModelChoices(machine: List<ModelOption>, selected: String):
     return aliases + (known ?: ModelOption(selected, prettyModel(selected), "Your last choice"))
 }
 
-/** The model chips of a new opencode session: its default, then every model its service offers. */
-internal fun opencodeModelChoices(machine: List<ModelOption>, selected: String): List<ModelOption> {
-    val all = listOf(ModelOption("default", "Default", "opencode's configured model")) + machine
+/** The model chips of a new session of another agent ([Backends.others]): its default, then every model it offers. */
+internal fun otherModelChoices(backend: String, machine: List<ModelOption>, selected: String): List<ModelOption> {
+    val all = listOf(ModelOption("default", "Default", "${Backends.label(backend)}'s configured model")) + machine
     return if (all.any { it.value == selected }) all else all + ModelOption(selected, selected, "")
 }
 
 // ───────────────────────────── Agent ─────────────────────────────
 
-/** Claude Code or opencode, on a machine that runs opencode's service. */
+/** Claude Code or one of [others], the other agents the machine has. */
 @Composable
-private fun AgentStep(opencode: Boolean, onSelect: (String?) -> Unit) {
+private fun AgentStep(others: List<String>, selected: String?, onSelect: (String?) -> Unit) {
     Column {
         Text("Agent", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(Space.sm))
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.sm), verticalArrangement = Arrangement.spacedBy(Space.sm)) {
-            TagChip(Backends.label(Backends.CLAUDE), selected = !opencode, onClick = { onSelect(null) })
-            TagChip(Backends.label(Backends.OPENCODE), selected = opencode, onClick = { onSelect(Backends.OPENCODE) })
+            (listOf(null) + others).forEach { b ->
+                TagChip(Backends.label(b), selected = b == selected, onClick = { onSelect(b) })
+            }
         }
     }
 }
 
 @Composable
-private fun ModelStep(selected: String, models: List<ModelOption>, opencode: Boolean, onSelect: (String) -> Unit) {
-    val options: List<ModelOption> = remember(selected, models, opencode) {
-        if (opencode) opencodeModelChoices(models, selected) else newAgentModelChoices(models, selected)
+private fun ModelStep(selected: String, models: List<ModelOption>, backend: String?, onSelect: (String) -> Unit) {
+    val options: List<ModelOption> = remember(selected, models, backend) {
+        if (backend != null) otherModelChoices(backend, models, selected) else newAgentModelChoices(models, selected)
     }
     Column {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Space.sm), verticalArrangement = Arrangement.spacedBy(Space.sm)) {

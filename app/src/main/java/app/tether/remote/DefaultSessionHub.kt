@@ -685,7 +685,7 @@ class SessionTransitions {
                 val id = next.pending?.identity ?: next.waitingFor ?: "needs-you"
                 if (announced[ref] != id) {
                     announced[ref] = id
-                    out += SessionEvent.NeedsYou(ref, next.title, next.pending, next.waitingFor)
+                    out += SessionEvent.NeedsYou(ref, next.title, next.pending, next.waitingFor, next.backend)
                 }
             }
             prev == null || firstSight -> Unit

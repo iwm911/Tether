@@ -184,6 +184,7 @@ class SessionChatTest {
         assertEquals("Thinking", statusVerb("Thinking..."))
         assertEquals("Working", statusVerb("…"))
         assertEquals("Open in a terminal on box · type /bg there to continue here", heldByTerminalText("box"))
+        assertEquals("Open in a terminal on box · type /quit there to continue here", heldByTerminalText("box", grok = true))
     }
 
     // ───────────── header status ─────────────

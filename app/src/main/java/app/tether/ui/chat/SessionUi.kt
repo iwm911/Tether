@@ -124,7 +124,7 @@ internal fun SessionStatusFooter(status: SessionStatusLine?, fallbackSince: Long
 
 /** Replaces the composer while a `claude` in a terminal holds the session. */
 @Composable
-internal fun TerminalHeldBar(machineName: String?) {
+internal fun TerminalHeldBar(machineName: String?, grok: Boolean = false) {
     Surface(
         shape = RoundedCornerShape(26.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
@@ -138,7 +138,7 @@ internal fun TerminalHeldBar(machineName: String?) {
             Icon(Icons.Rounded.Terminal, contentDescription = null, tint = TetherTheme.colors.faint, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(10.dp))
             Text(
-                heldByTerminalText(machineName),
+                heldByTerminalText(machineName, grok),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -251,8 +251,9 @@ internal fun EditingBanner(original: String, restoreCode: Boolean, onRestoreCode
     }
 }
 
-internal fun heldByTerminalText(machineName: String?) =
-    "Open in a terminal on ${machineName ?: "your computer"} · type /bg there to continue here"
+/** Grok can't hand an open session over: it has to be closed there. */
+internal fun heldByTerminalText(machineName: String?, grok: Boolean = false) =
+    "Open in a terminal on ${machineName ?: "your computer"} · type ${if (grok) "/quit" else "/bg"} there to continue here"
 
 /** Replaces the composer in a subagent's transcript. */
 @Composable

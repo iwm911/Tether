@@ -364,12 +364,13 @@ fun PermissionCard(
     if (item.toolName == app.tether.core.ASK_USER_QUESTION) {
         // The picker lives in the decision panel; the history keeps one quiet line.
         val q = remember(item.inputJson) { app.tether.core.AskQuestions.parse(item.inputJson).questions.firstOrNull()?.question }
+        val agent = LocalAgentName.current
         Row(modifier.fillMaxWidth().padding(horizontal = Space.gutter, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Rounded.QuestionAnswer, contentDescription = null, tint = TetherTheme.colors.clay, modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(8.dp))
             Text(
                 when (item.state) {
-                    PermissionState.PENDING -> "Claude asked" + (q?.let { ": $it" } ?: " a question")
+                    PermissionState.PENDING -> "$agent asked" + (q?.let { ": $it" } ?: " a question")
                     PermissionState.DENIED -> "Question skipped"
                     PermissionState.CANCELLED -> "Question withdrawn"
                     else -> "Answered" + (q?.let { ": $it" } ?: "")
@@ -633,7 +634,7 @@ private fun DecisionBody(
                     TetherTextField(
                         value = feedback,
                         onValueChange = { feedback = it },
-                        label = "Tell Claude what to do instead",
+                        label = "Tell ${LocalAgentName.current} what to do instead",
                         placeholder = if (message != null) "e.g. Wait until the tests pass, then send it" else "e.g. Use the staging database, not prod",
                         singleLine = false,
                         minLines = 2,

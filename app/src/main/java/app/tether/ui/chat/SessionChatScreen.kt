@@ -115,7 +115,7 @@ internal fun sessionComposerHint(s: SessionChatUiState): String? {
     return when {
         s.waking -> "Waking…"
         s.retired && !s.sending && s.session != null -> "Stopped · your reply wakes it"
-        queued > 0 -> if (queued == 1) "1 message queued · Claude reads it next" else "$queued messages queued · Claude reads them next"
+        queued > 0 -> if (queued == 1) "1 message queued · ${s.agentName} reads it next" else "$queued messages queued · ${s.agentName} reads them next"
         else -> null
     }
 }
@@ -338,10 +338,10 @@ fun SessionChatScreen(
                         RawItemsList(state.items, contentPadding = listPadding)
                     } else {
                         val onEdit: ((ChatItem.User) -> Unit)? =
-                            if (!state.readOnly && !state.heldByTerminal && !state.opencode) vm::startEdit else null
+                            if (!state.readOnly && !state.heldByTerminal && !state.otherAgent) vm::startEdit else null
                         CompositionLocalProvider(
                             LocalChatCwd provides conv.cwd, LocalSubagentLinks provides subagentLinks,
-                            LocalWorkflowAgents provides workflowAgents, LocalEditMessage provides onEdit,
+                            LocalWorkflowAgents provides workflowAgents, LocalEditMessage provides onEdit, LocalAgentName provides state.agentName,
                         ) {
                             FileLinkHost(remoteFiles, base = conv.cwd) {
                                 ChatList(
@@ -382,7 +382,7 @@ fun SessionChatScreen(
                 if (dialog != null) {
                     SessionDialogPanel(dialog, busy = state.pressing, onKeys = vm::pressKeys)
                 } else {
-                    CompositionLocalProvider(LocalAgentName provides if (state.opencode) "opencode" else "Claude") {
+                    CompositionLocalProvider(LocalAgentName provides state.agentName) {
                         DecisionPanel(
                             pending = conv.pendingPermissions,
                             respondingIds = respondingIds,
@@ -412,33 +412,32 @@ fun SessionChatScreen(
             ) { mode ->
                 when (mode) {
                     2 -> ReadOnlySubagentBar(subagentTitle ?: "Subagent", onOpenSession = onBack)
-                    1 -> TerminalHeldBar(state.machineName)
+                    1 -> TerminalHeldBar(state.machineName, grok = state.session?.isGrok == true)
                     else -> Column {
                         AnimatedVisibility(editing != null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
                             editing?.let { e ->
                                 EditingBanner(e.original, e.restoreCode, onRestoreCode = vm::setRestoreCode, onCancel = vm::cancelEdit)
                             }
                         }
+                        CompositionLocalProvider(LocalAgentName provides state.agentName) {
                         Composer(
                         state = vm.composer,
                         onSend = vm::send,
                         placeholder = when {
                             editing != null -> "Edit your message…"
                             state.items.isEmpty() && !conv.loadingHistory -> "How can I help you today?"
-                            state.opencode && state.working -> "Add a message — opencode reads it next…"
-                            state.opencode -> "Reply to opencode…"
-                            state.working -> "Add a message — Claude reads it next…"
-                            else -> "Reply to Claude…"
+                            state.working -> "Add a message — ${state.agentName} reads it next…"
+                            else -> "Reply to ${state.agentName}…"
                         },
                         enabled = true,
                         sending = state.sending,
                         working = state.working,
                         onStop = vm::interrupt,
                         permissionMode = state.permissionMode,
-                        // Mode and model switches type into Claude Code's terminal: an opencode session has neither.
-                        onCycleMode = if (state.opencode) null else vm::cycleMode,
+                        // Mode switches type into Claude Code's terminal: another agent's session has none.
+                        onCycleMode = if (state.otherAgent) null else vm::cycleMode,
                         modeEnabled = !state.retired,
-                        onSelectMode = if (state.opencode) null else vm::setMode,
+                        onSelectMode = if (state.otherAgent) null else vm::setMode,
                         model = state.model,
                         models = conv.models.ifEmpty { machineModels },
                         onSelectModel = if (state.opencode) null else vm::setModel,
@@ -446,6 +445,7 @@ fun SessionChatScreen(
                         hint = sessionComposerHint(state),
                         onError = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
                     )
+                        }
                     }
                 }
             }
@@ -458,7 +458,7 @@ fun SessionChatScreen(
     if (confirmStop) {
         ConfirmSessionDialog(
             title = "Stop this session?",
-            body = "Claude stops on ${state.machineName ?: "the machine"}. The conversation stays — your next message wakes it with the same history.",
+            body = "${state.agentName} stops on ${state.machineName ?: "the machine"}. The conversation stays — your next message wakes it with the same history.",
             confirm = "Stop",
             danger = false,
             onConfirm = { confirmStop = false; vm.stop() },
@@ -470,6 +470,8 @@ fun SessionChatScreen(
             title = "Remove this session?",
             body = if (state.opencode) {
                 "It is archived in opencode on ${state.machineName ?: "the machine"} and leaves this list. opencode keeps the conversation."
+            } else if (state.session?.isGrok == true) {
+                "It is stopped on ${state.machineName ?: "the machine"} and leaves this list. Grok keeps the conversation; it shows up here again if it goes on there."
             } else {
                 "It is stopped and removed from Claude Code's list on ${state.machineName ?: "the machine"}. The transcript file stays on disk."
             },
