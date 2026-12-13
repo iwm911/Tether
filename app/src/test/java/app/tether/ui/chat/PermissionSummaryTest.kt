@@ -25,5 +25,6 @@ class PermissionSummaryTest {
         assertEquals("# Title\nDo it", summarizePermission("ExitPlanMode", "{\"plan\":\"# Title\\nDo it\"}").plan)
         assertEquals("# Title\nDo", summarizePermission("ExitPlanMode", "{\"plan\":\"# Title\\nDo").plan)
         assertNull(summarizePermission("ExitPlanMode", "{}").plan)
+        assertEquals("The plan is empty", summarizePermission("ExitPlanMode", "{}").note)
     }
 }

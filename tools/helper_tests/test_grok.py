@@ -210,6 +210,7 @@ class GrokTest(unittest.TestCase):
 
     def start_leader(self, *resident):
         self.leader = FakeLeader(os.path.join(self.grok, "leader.sock"))
+        os.utime(self.leader.path, (1, 1))  # it was there before the sessions
         for sid in resident:
             self.leader.resident[sid] = {}
         return self.leader
@@ -449,6 +450,49 @@ class GrokTest(unittest.TestCase):
                 leader.close()
                 self.leader = None
 
+    def test_a_turn_older_than_the_leader_is_over_before_grok_says_so(self):
+        self.session(events=[self.started()])
+        self.session(SID2, events=[self.started()])
+        os.utime(os.path.join(self.files[SID2], "events.jsonl"), (0, 0))
+        self.start_leader(SID)
+        self.assertEqual({s["sessionId"]: s["state"] for s in self.h.GkLister().sessions(ask=False)},
+                         {SID: "working", SID2: "idle"})
+        self.assertEqual(self.grok_calls(), [])
+
+    def test_follow_keeps_a_background_subagents_prompt_when_the_turn_ends(self):
+        self.session(events=[self.started()])
+        self.subagent()
+        leader = self.start_leader(SID)
+        leader.open[SID] = permission(SID, "call-sub")
+        f = self.h.GkFollower(SID, self.files[SID])
+
+        def pending():
+            end = time.time() + 2
+            while time.time() < end:
+                f.attach()
+                o = f.client and f.client.message(0.1)
+                while o:
+                    f.on_message(o)
+                    o = f.client.message(0)
+            f.emit_state()
+            s = json.loads(f.session_json)
+            return s["state"], (s["pending"] or {}).get("toolUseId")
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(pending(), ("needs_you", "call-sub"))
+            self.events(SID, {"type": "turn_ended", "outcome": "completed"})
+            leader.broadcast({"method": "_x.ai/session_notification", "params": {
+                "sessionId": SID, "update": {"sessionUpdate": "turn_completed"}}})
+            self.assertEqual(pending(), ("needs_you", "call-sub"))
+            self.assertIsNone(f.status)  # nothing runs: no "Working…"
+            leader.open.clear()  # answered elsewhere
+            leader.broadcast({"method": "_x.ai/session_notification", "params": {
+                "sessionId": SID, "update": {"sessionUpdate": "interaction_resolved", "tool_call_id": "call-sub"}}})
+            self.events(SID2, {"type": "turn_ended", "outcome": "completed"})
+            self.assertEqual(pending(), ("idle", None))
+            f.detach()
+
     def test_a_wait_ends_with_the_leader(self):
         self.two_waiting()
         lister = self.h.GkLister()
@@ -565,8 +609,10 @@ class GrokTest(unittest.TestCase):
             with self.subTest(text=text):
                 self.leader.got.clear()
                 self.run_main(["send", SID], {"text": text})
-                # Grok itself turns it on whatever the command says.
+                # Grok takes a bare command as "on".
                 self.assertEqual(self.mode_calls()[-1], (on, False))
+                self.assertEqual(self.leader.sent("session/prompt")[0]["prompt"][0]["text"],
+                                 "/always-approve " + ("on" if on else "off"))
                 m = self.leader.methods()
                 self.assertGreater(len(m) - m[::-1].index("_x.ai/yolo_mode_changed") - 1, m.index("session/prompt"))
                 self.events(SID, {"type": "yolo_toggled", "enabled": on})

@@ -51,9 +51,11 @@ class GrokSessionTest {
     }
 
     @Test
-    fun onlyAModelSwitchIsSentWithoutABubble() {
-        assertTrue(GrokModelCommand.matches("/model grok-4.6"))
-        assertFalse(GrokModelCommand.matches("/model grok 4.6"))
-        assertFalse(GrokModelCommand.matches("/model"))
+    fun onlyRewrittenCommandsAreSentWithoutABubble() {
+        assertTrue(GrokRewrittenCommand.matches("/model grok-4.6"))
+        assertTrue(GrokRewrittenCommand.matches("/yolo"))
+        assertFalse(GrokRewrittenCommand.matches("/yolo, let's go"))
+        assertFalse(GrokRewrittenCommand.matches("/model grok 4.6"))
+        assertFalse(GrokRewrittenCommand.matches("/model"))
     }
 }

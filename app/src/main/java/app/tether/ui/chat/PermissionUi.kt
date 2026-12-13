@@ -171,6 +171,7 @@ internal fun summarizePermission(toolName: String, inputJson: String): Permissio
     val icon = label?.icon
     return when (toolName) {
         "ExitPlanMode" -> PermissionSummary(
+            note = "The plan is empty", // shows when there is none
             action = "go ahead with this plan?", verb = verb, target = target, icon = icon,
             // Long plans come cut off, which leaves the JSON open.
             plan = obj.str("plan") ?: partialString(inputJson, "plan")?.takeIf { it.isNotBlank() },

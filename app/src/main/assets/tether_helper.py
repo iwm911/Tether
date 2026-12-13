@@ -8751,6 +8751,12 @@ def gk_make_session(sid, d, state, pending=None, terminal=None):
     }
 
 
+def gk_outlived(d, turn):
+    """Whether the leader started after the turn's last sign of life: it ran in one that is gone."""
+    files = [m[0] for m in turn["mark"]] if turn["waiting"] else []
+    return max(map(mtime_ms, files + [os.path.join(d, "events.jsonl")])) < mtime_ms(gk_socket())
+
+
 class GkLister(object):
     """Grok's sessions as Session objects, newest first, read from disk. The leader is asked (one short connection)
     only about sessions whose last turn looks open: whether it still has them, and what they wait for."""
@@ -8855,6 +8861,8 @@ class GkLister(object):
                     state = "needs_you" if turn["waiting"] else "working"
                 elif sid in asked:
                     state, pending = asked[sid]
+                elif gk_outlived(d, turn):
+                    state = "idle"
                 elif turn["waiting"] and not unsure:
                     continue
                 else:
@@ -9140,6 +9148,7 @@ class GkFollower(object):
         self.status = self.title = self.session_json = None
         self.next_try = 0.0
         self.tried = None  # the turn next_try is about
+        self.rejoin = 0.0  # when to join anew
         self.busy_at = time.time()
 
     def write(self, obj):
@@ -9194,9 +9203,12 @@ class GkFollower(object):
         if running:
             self.busy_at = now
         if self.client is not None:
-            if self.client.closed or (not running and not self.open and now - self.busy_at > self.IDLE_DETACH):
+            rejoin = self.rejoin and (not turn["running"] or now > self.rejoin)
+            if rejoin or self.client.closed or (not running and not self.open and now - self.busy_at > self.IDLE_DETACH):
                 self.detach()
-            return
+            if not rejoin:
+                return
+            self.rejoin = self.next_try = 0.0
         if not running or now < self.next_try:
             return
         self.next_try = now + 2.0
@@ -9214,7 +9226,8 @@ class GkFollower(object):
                 if pending:
                     self.open[pending["toolUseId"]] = pending
             self.client, c = c, None
-            self.set_status(u"Working…")
+            if turn["running"]:
+                self.set_status(u"Working…")
         except HelperError:
             pass
         finally:
@@ -9256,7 +9269,8 @@ class GkFollower(object):
         elif kind == "retry_state" and u.get("type") == "retrying":
             self.set_status(u"Retrying — %s (attempt %s)" % (one_line(u.get("reason") or "", 120), u.get("attempt") or "?"))
         elif kind == "turn_completed":
-            self.open.clear()
+            # What is still open may be a background subagent's: Grok repeats to whoever joins what really is.
+            self.rejoin = time.time() + 1.0 if self.open else 0.0  # sooner once the disk has the turn's end too
             self.sync()  # the turn's last lines first, then the draft goes
             self.clear_draft()
             self.set_status(None)
@@ -9378,9 +9392,12 @@ def gk_send(sid, req):
         else:
             m = re.match(r"^/(?:always-approve|yolo)(?:\s+(on|off))?\s*$", text.strip())
             on = m and (m.group(1) == "on" if m.group(1) else gk_mode(sid, d) != "bypassPermissions")
+            if m:
+                # Outside its own terminal Grok takes the bare command as "on", and during a turn it runs it only
+                # afterwards: say which one is meant.
+                text = "/always-approve " + ("on" if on else "off")
             gk_prompt(c, sid, text, req.get("images"))
             if m:
-                # Outside its own terminal Grok takes every form of this, "off" too, as "on": say what was meant.
                 mode = "bypassPermissions" if on else "default"
                 gk_remember(GK_MODES_PATH, sid, mode)
                 gk_set_mode(c, sid, mode)
