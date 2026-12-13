@@ -8484,11 +8484,11 @@ def gk_attach(client, sid, d):
     had: without saying so, Grok would wake it in its config's mode, which can be always-approve."""
     cwd = gk_cwd(d)
     params = {"sessionId": sid, "cwd": cwd, "mcpServers": []}
-    entry = gk_roster(client).get(sid) or {}
-    if entry.get("resident"):
+    if (gk_roster(client).get(sid) or {}).get("resident"):
         client.call("session/resume", params)
-        if entry.get("yolo") is True and gk_mode(sid, d) not in (None, "bypassPermissions"):
-            gk_set_mode(client, sid, gk_mode(sid, d))  # another window made it always-approve: the phone's pick wins
+        mode = gk_mode(sid, d)
+        if mode:  # the phone's pick wins over another window's. (The roster's own "yolo" misses the typed command.)
+            gk_set_mode(client, sid, mode)
         return
     if not os.path.isdir(cwd):
         raise HelperError("The folder %s does not exist any more." % cwd)
@@ -8521,8 +8521,8 @@ _gk_json_cache = {}
 _gk_turn_cache = {}
 
 
-def gk_summary(d):
-    path = os.path.join(d, "summary.json")
+def gk_summary(d, name="summary.json"):
+    path = os.path.join(d, name)
     key = (mtime_ms(path), file_size(path))
     hit = _gk_json_cache.get(path)
     if hit and hit[0] == key:
@@ -8539,8 +8539,26 @@ def gk_cwd(d):
 
 
 def gk_turn(d):
-    """What events.jsonl says of the session's last turn: {running, waiting, yolo, outcome, started}. waiting: it sits at a
-    permission check, a question or a plan (Grok's own auto-review passes through there too, for seconds)."""
+    """What the disk says of the session's last turn: {running, waiting, yolo, outcome, started, mark}. waiting: it sits at
+    a permission check, a question or a plan (Grok's own auto-review passes through there too, for seconds), or one of
+    its subagents does: Grok asks for those in this session's name, even after its turn ended. mark changes with
+    whatever it may wait for."""
+    out = dict(gk_own_turn(d))
+    waits = [d] if out["waiting"] else []
+    for p in glob.glob(os.path.join(glob.escape(d), "subagents", "*", "meta.json")):
+        if gk_summary(os.path.dirname(p), "meta.json").get("status") == "running":
+            for c in glob.glob(os.path.join(glob.escape(os.path.join(gk_home(), "sessions")), "*",
+                                            glob.escape(os.path.basename(os.path.dirname(p))))):
+                if gk_own_turn(c)["waiting"]:
+                    waits.append(c)
+    out["waiting"] = bool(waits)
+    files = [os.path.join(w, "events.jsonl") for w in sorted(waits)]
+    out["mark"] = [(f, mtime_ms(f), file_size(f)) for f in files] or out["started"]
+    return out
+
+
+def gk_own_turn(d):
+    """gk_turn without the subagents."""
     path = os.path.join(d, "events.jsonl")
     size = file_size(path)
     key = (mtime_ms(path), size)
@@ -8741,7 +8759,7 @@ class GkLister(object):
 
     def __init__(self, timeout=GK_POLL_TIMEOUT):
         self.timeout = timeout
-        self.asked = {}  # sid -> (events.jsonl key, at, state, pending)
+        self.asked = {}  # sid -> (the turn's mark, at, state, pending)
 
     def files(self):
         out = []
@@ -8752,31 +8770,36 @@ class GkLister(object):
         out.sort(reverse=True)
         return out
 
-    def open_turns(self, todo):
-        """{sid: (state, pending)} for sessions with an open turn on disk and no terminal holding them."""
+    def open_turns(self, todo, ask=True):
+        """{sid: (state, pending)} for sessions with an open turn on disk and no terminal holding them. One that can't
+        be asked about keeps the last answer; it is missing when there is none. ask=False: only what is known."""
         if not todo:
             return {}
         if not gk_leader_up():
             self.asked.clear()
             return dict((sid, ("idle", None)) for sid, _d, _t in todo)
         now = time.time()
-        out, ask = {}, []
+        out, due = {}, []
         for sid, d, turn in todo:
-            p = os.path.join(d, "events.jsonl")
-            key = (mtime_ms(p), file_size(p)) if turn["waiting"] else "running"
             hit = self.asked.get(sid)
-            if hit and hit[0] == key and now - hit[1] < self.RECHECK:
+            if hit and hit[0] == turn["mark"]:
                 out[sid] = hit[2:]
-            else:
-                ask.append((sid, d, turn, key))
-        if not ask:
-            return out
+            if sid not in out or now - hit[1] >= self.RECHECK:
+                due.append((sid, d, turn))
+        if due and ask:
+            try:
+                self.ask(due, out)
+            except HelperError:
+                pass  # a leader in trouble: what it said last still stands
+        return out
+
+    def ask(self, due, out):
         with GkClient(timeout=self.timeout) as c:
             roster = gk_roster(c)
-            for sid, d, turn, key in ask:
+            for sid, d, turn in due:
                 entry = roster.get(sid) or {}
-                state, pending = "working", None
-                if not entry.get("resident") or entry.get("activity") == "idle":
+                state, pending = "working" if turn["running"] else "idle", None
+                if not entry.get("resident") or (entry.get("activity") == "idle" and not turn["waiting"]):
                     state = "idle"  # the process running that turn is gone
                 elif turn["waiting"]:
                     cwd = gk_cwd(d)
@@ -8784,19 +8807,23 @@ class GkLister(object):
                         c.call("session/resume", {"sessionId": sid, "cwd": cwd, "mcpServers": []})
                         _req, pending = gk_wait_request(c, sid, cwd, 0.6)
                     except HelperError as e:  # this one only: the others still get asked about
-                        if entry.get("activity") == "needs_input":
+                        if entry.get("activity") == "needs_input" and sid not in out:
                             out[sid] = ("needs_you", None)
                         if c.closed or getattr(e, "code", None) == "ETIMEOUT":
                             break
                         continue
                     if pending:
                         state = "needs_you"
+                    elif entry.get("activity") == "idle":
+                        state = "idle"
                 out[sid] = (state, pending)
                 if pending or not turn["waiting"] or state == "idle":
-                    self.asked[sid] = (key, now, state, pending)  # else Grok reviews it itself: ask again soon
-        return out
+                    self.asked[sid] = (turn["mark"], time.time(), state, pending)  # else Grok reviews it: ask again soon
+                else:
+                    self.asked.pop(sid, None)
 
-    def sessions(self, want_cwd=None, limit=SESSIONS_LIMIT, before=None):
+    def sessions(self, want_cwd=None, limit=SESSIONS_LIMIT, before=None, ask=True, unsure=True):
+        """unsure=False leaves out a session that may be waiting for the user when the leader couldn't be asked."""
         want = os.path.abspath(os.path.expanduser(want_cwd)) if want_cwd else None
         removed = read_json(GK_REMOVED_PATH, {})
         removed = removed if isinstance(removed, dict) else {}
@@ -8807,7 +8834,7 @@ class GkLister(object):
                 break
             s = gk_summary(d)
             cwd = gk_cwd(d)
-            if not cwd or s.get("parent_session_id") or (want and cwd != want and not cwd.startswith(want.rstrip("/") + "/")):
+            if not cwd or s.get("session_kind") == "subagent" or s.get("parent_session_id") or (want and cwd != want and not cwd.startswith(want.rstrip("/") + "/")):
                 continue
             if sid in removed and gk_turn(d)["started"] <= removed[sid]:
                 continue  # until it goes on; Grok still adds to its files while it closes one
@@ -8817,17 +8844,21 @@ class GkLister(object):
                 continue
             rows.append((sid, d, gk_turn(d)))
         try:
-            asked = self.open_turns([r for r in rows if r[2]["running"] and r[0] not in terminals])
+            asked = self.open_turns([r for r in rows if (r[2]["running"] or r[2]["waiting"]) and r[0] not in terminals], ask)
         except Exception:  # noqa -- a leader in trouble: what the disk says still stands
             asked = {}
         out = []
         for sid, d, turn in rows:
             state, pending = "idle", None
-            if turn["running"]:
+            if turn["running"] or (turn["waiting"] and sid not in terminals):
                 if sid in terminals:
                     state = "needs_you" if turn["waiting"] else "working"
+                elif sid in asked:
+                    state, pending = asked[sid]
+                elif turn["waiting"] and not unsure:
+                    continue
                 else:
-                    state, pending = asked.get(sid) or ("working", None)
+                    state = "working"
             elif turn["outcome"] in ("failed", "error"):
                 state = "failed"
             out.append(gk_make_session(sid, d, state, pending, terminals.get(sid)))
@@ -8836,9 +8867,10 @@ class GkLister(object):
 
 
 def gk_sessions(want_cwd=None, limit=SESSIONS_LIMIT, before=None):
-    """[] on any trouble: Grok never breaks the list of the other agents' sessions."""
+    """[] on any trouble: Grok never breaks the list of the other agents' sessions. The app merges this list into what it
+    has, so a session in doubt is left out: calling it working would take back an open prompt."""
     try:
-        return GkLister(timeout=1.5).sessions(want_cwd, limit, before)
+        return GkLister(timeout=1.5).sessions(want_cwd, limit, before, unsure=False)
     except Exception:  # noqa
         return []
 
@@ -8862,6 +8894,10 @@ class GkWatch(object):
         except (AttributeError, ValueError, OSError):
             pass
         lister = GkLister()
+        try:
+            self.list = lister.sessions(*self.args, ask=False)  # stands in until Grok has answered
+        except Exception:  # noqa
+            pass
         while True:
             try:
                 self.list = lister.sessions(*self.args)
@@ -8882,7 +8918,7 @@ def gk_session_now(sid, d=None, pending=None, lister=None):
     turn = gk_turn(d)
     if pending:
         return gk_make_session(sid, d, "needs_you", pending, term)
-    if not turn["running"]:
+    if not turn["running"] and (term or not turn["waiting"]):
         return gk_make_session(sid, d, "failed" if turn["outcome"] in ("failed", "error") else "idle", None, term)
     if term:
         return gk_make_session(sid, d, "needs_you" if turn["waiting"] else "working", None, term)
@@ -9103,6 +9139,7 @@ class GkFollower(object):
         self.draft_dirty = self.has_draft = False
         self.status = self.title = self.session_json = None
         self.next_try = 0.0
+        self.tried = None  # the turn next_try is about
         self.busy_at = time.time()
 
     def write(self, obj):
@@ -9137,8 +9174,9 @@ class GkFollower(object):
             self.write({"e": "line", "line": {"type": "ai-title", "aiTitle": title, "sessionId": self.sid}})
         pending = next(iter(self.open.values()), None)
         turn = gk_turn(self.dir)
-        if self.client is not None and turn["running"] and not pending:
-            s = gk_make_session(self.sid, self.dir, "working")  # attached: no request means it isn't waiting
+        if self.client is not None and (turn["running"] or turn["waiting"]) and not pending:
+            # Attached: no request means it isn't waiting.
+            s = gk_make_session(self.sid, self.dir, "working" if turn["running"] else "idle")
         else:
             s = gk_session_now(self.sid, self.dir, pending, self.lister)
         s = json.dumps(s, ensure_ascii=False, separators=(",", ":"))
@@ -9149,7 +9187,10 @@ class GkFollower(object):
     def attach(self):
         """Joins the session in the leader while a turn runs there; never wakes one just to look at it."""
         now = time.time()
-        running = gk_turn(self.dir)["running"]
+        turn = gk_turn(self.dir)
+        running = turn["running"] or turn["waiting"]
+        if turn["started"] != self.tried:
+            self.tried, self.next_try = turn["started"], 0.0
         if running:
             self.busy_at = now
         if self.client is not None:
@@ -9335,10 +9376,14 @@ def gk_send(sid, req):
         if m:
             gk_set_model(c, sid, m.group(1))
         else:
+            m = re.match(r"^/(?:always-approve|yolo)(?:\s+(on|off))?\s*$", text.strip())
+            on = m and (m.group(1) == "on" if m.group(1) else gk_mode(sid, d) != "bypassPermissions")
             gk_prompt(c, sid, text, req.get("images"))
-            m = re.match(r"^/always-approve\s+(on|off)\s*$", text.strip())
             if m:
-                gk_remember(GK_MODES_PATH, sid, "bypassPermissions" if m.group(1) == "on" else "default")
+                # Outside its own terminal Grok takes every form of this, "off" too, as "on": say what was meant.
+                mode = "bypassPermissions" if on else "default"
+                gk_remember(GK_MODES_PATH, sid, mode)
+                gk_set_mode(c, sid, mode)
 
 
 def gk_reply(sid, want, build):
@@ -9348,7 +9393,8 @@ def gk_reply(sid, want, build):
     gk_require_free(sid)
     if not isinstance(want, str) or not want:
         raise coded_error("The answer does not say which prompt it is for.", "EINVAL")
-    if not gk_turn(d)["running"] or not gk_leader_up():
+    turn = gk_turn(d)
+    if not (turn["running"] or turn["waiting"]) or not gk_leader_up():
         raise coded_error("That prompt is no longer open.", "ESTALE")
     with GkClient() as c:
         if not (gk_roster(c).get(sid) or {}).get("resident"):

@@ -90,6 +90,7 @@ import app.tether.core.WorkflowMeta
 import app.tether.core.parseSendMessage
 import app.tether.ui.chat.render.CodeBlock
 import app.tether.ui.chat.render.ToolPresentation
+import app.tether.ui.chat.render.partialString
 import app.tether.ui.components.CodeChip
 import app.tether.ui.components.PrimaryButton
 import app.tether.ui.components.SecondaryButton
@@ -128,6 +129,8 @@ internal data class PermissionSummary(
     val fields: List<Pair<String, String>> = emptyList(),
     /** A message to another session (`SendMessage`): the panel shows it as the message it is. */
     val message: SendMessageInput? = null,
+    /** A plan to approve: shown as prose. */
+    val plan: String? = null,
 )
 
 private val PermJson = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -169,7 +172,8 @@ internal fun summarizePermission(toolName: String, inputJson: String): Permissio
     return when (toolName) {
         "ExitPlanMode" -> PermissionSummary(
             action = "go ahead with this plan?", verb = verb, target = target, icon = icon,
-            command = obj.str("plan") ?: "The plan is empty",
+            // Long plans come cut off, which leaves the JSON open.
+            plan = obj.str("plan") ?: partialString(inputJson, "plan")?.takeIf { it.isNotBlank() },
         )
         "Bash", "BashOutput" -> PermissionSummary(
             action = "run a command", verb = verb, target = target.ifEmpty { obj.str("command").orEmpty() }, icon = icon,
@@ -609,8 +613,9 @@ private fun DecisionBody(
                     modifier = Modifier.padding(start = 28.dp),
                 )
             }
-            if (message?.text != null) {
-                MessagePreview(message.text, expanded = codeOpen, onToggle = { haptics.tick(); codeOpen = !codeOpen }, modifier = Modifier.padding(top = 12.dp))
+            val prose = message?.text ?: summary.plan
+            if (prose != null) {
+                MessagePreview(prose, expanded = codeOpen, onToggle = { haptics.tick(); codeOpen = !codeOpen }, modifier = Modifier.padding(top = 12.dp))
             } else {
                 PanelCode(summary, expanded = codeOpen, onToggle = { haptics.tick(); codeOpen = !codeOpen }, modifier = Modifier.padding(top = 12.dp))
             }

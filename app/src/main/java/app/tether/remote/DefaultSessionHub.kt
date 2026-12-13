@@ -58,6 +58,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 
+/** What the helper takes as a model switch; anything else goes to Grok as a message. */
+internal val GrokModelCommand = Regex("/model\\s+\\S+")
+
 /**
  * [SessionHub] over the helper's one-session commands ([SessionRemote]).
  *
@@ -527,7 +530,7 @@ class DefaultSessionHub(
         val conv = synchronized(convs) { convs.entries.firstOrNull { it.key.ref == ref && it.key.agentId == null }?.value }
         val busy = session(ref)?.state == SessionState.WORKING
         // Grok's model switch leaves nothing in its transcript: shown, it would stay there as a message never read.
-        val silent = session(ref)?.isGrok == true && text.startsWith("/model ")
+        val silent = session(ref)?.isGrok == true && GrokModelCommand.matches(text.trim())
         val local = conv?.takeIf { !silent }?.let { c -> synchronized(c.lock) { c.reducer.addOptimisticUser(text, images.size, queued = busy) }.also { c.bump() } }
         try {
             return remote.send(ref.connectionId, ref.sessionId, text, paths)

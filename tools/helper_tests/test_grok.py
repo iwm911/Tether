@@ -317,7 +317,8 @@ class GrokTest(unittest.TestCase):
         self.session(events=[self.started(), self.WAITING])
         self.start_leader(SID).silent = True
         self.h.GK_POLL_TIMEOUT = 0.5
-        self.assertEqual([s["sessionId"] for s in self.h.gk_sessions()], [SID])  # what the disk says
+        self.assertEqual(self.h.gk_sessions(), [])  # it may be waiting for the user: the app keeps what it has
+        self.assertEqual([s["sessionId"] for s in self.h.GkLister(0.5).sessions()], [SID])  # `watch`: what the disk says
         with open(os.path.join(self.files[SID], "summary.json"), "w") as f:
             f.write("{not json")
         self.session(SID2)
@@ -352,9 +353,10 @@ class GrokTest(unittest.TestCase):
                              env=dict(os.environ, HOME=self.home))
         try:
             at = time.time()
-            self.assertIn("snapshot", p.stdout.readline().decode())
+            first = p.stdout.readline().decode()
+            self.assertIn("snapshot", first)
+            self.assertIn(SID, first)  # what the disk says, until Grok answers
             self.assertLess(time.time() - at, 2.0)
-            self.assertIn(SID, p.stdout.readline().decode())  # what the disk says, once Grok was given up on
         finally:
             p.kill()
             p.wait()
@@ -388,6 +390,64 @@ class GrokTest(unittest.TestCase):
         leader.refuse_resume.add(SID)
         leader.resident[SID] = {"activity": "needs_input"}
         self.assertEqual(self.states(self.h.GkLister()), {SID: ("needs_you", None), SID2: ("needs_you", "call-2")})
+
+    def test_a_grok_that_stops_answering_takes_no_prompt_back(self):
+        leader = self.two_waiting()
+        lister = self.h.GkLister(0.5)
+        waits = {SID: ("needs_you", "call-1"), SID2: ("needs_you", "call-2")}
+        self.assertEqual(self.states(lister), waits)
+        lister.RECHECK = 0
+        leader.silent = True
+        self.assertEqual(self.states(lister), waits)
+        leader.silent = False
+        leader.refuse_resume.add(SID)
+        self.assertEqual(self.states(lister), waits)
+        del leader.open[SID2]  # answered elsewhere
+        self.assertEqual(self.states(lister), {SID: ("needs_you", "call-1"), SID2: ("working", None)})
+
+    def test_a_new_turn_after_a_dead_one_is_working(self):
+        self.session(events=[self.started()])
+        leader = self.start_leader()
+        lister = self.h.GkLister()
+        follower = self.h.GkFollower(SID, self.files[SID])
+        self.assertEqual(self.states(lister)[SID][0], "idle")
+        with redirect_stdout(io.StringIO()):
+            follower.attach()
+        self.assertIsNone(follower.client)
+        leader.resident[SID] = {"activity": "working"}
+        self.events(SID, dict(self.started(), ts="2026-12-13T09:00:00Z"))
+        self.assertEqual(self.states(lister)[SID][0], "working")
+        with redirect_stdout(io.StringIO()):
+            follower.attach()
+        self.assertIsNotNone(follower.client)
+        follower.client.close()
+
+    def subagent(self, *events):
+        """SID2 as a subagent of SID, as Grok leaves it on disk."""
+        self.session(SID2, events=list(events) or [self.started(), self.WAITING], session_kind="subagent")
+        d = os.path.join(self.files[SID], "subagents", SID2)
+        os.makedirs(d)
+        with open(os.path.join(d, "meta.json"), "w") as f:
+            json.dump({"parent_session_id": SID, "child_session_id": SID2, "status": "running"}, f)
+
+    def test_a_subagent_waiting_for_approval_is_its_sessions_wait(self):
+        end = {"type": "turn_ended", "outcome": "completed"}
+        for running, events in ((True, [self.started()]), (False, [self.started(), end])):  # the second: in the background
+            with self.subTest(running=running):
+                shutil.rmtree(os.path.join(self.grok, "sessions"), ignore_errors=True)
+                self.session(events=events)
+                self.subagent()
+                leader = self.start_leader(SID)
+                leader.resident[SID] = {"activity": "working" if running else "idle"}
+                leader.open[SID] = permission(SID, "call-sub")
+                lister = self.h.GkLister()
+                self.assertEqual(self.states(lister), {SID: ("needs_you", "call-sub")})  # and no row of its own
+                self.run_main(["answer", SID], {"toolUseId": "call-sub", "decision": "allow"})
+                self.assertEqual(len(leader.answers()), 1)
+                self.events(SID2, {"type": "phase_changed", "phase": "tool_execution"})
+                self.assertEqual(self.states(lister), {SID: ("working" if running else "idle", None)})
+                leader.close()
+                self.leader = None
 
     def test_a_wait_ends_with_the_leader(self):
         self.two_waiting()
@@ -490,8 +550,7 @@ class GrokTest(unittest.TestCase):
     def test_the_phones_mode_wins_over_another_window(self):
         self.session()
         self.h.gk_remember(self.h.GK_MODES_PATH, SID, "default")
-        leader = self.start_leader(SID)
-        leader.resident[SID] = {"yolo": True}
+        leader = self.start_leader(SID)  # whose roster may not even say so
         self.run_main(["send", SID], {"text": "go on"})
         self.assertEqual(self.mode_calls(), [(False, False)])
         m = leader.methods()
@@ -500,9 +559,21 @@ class GrokTest(unittest.TestCase):
     def test_always_approve_sent_from_the_phone_is_remembered(self):
         self.session(events=[self.started(True), {"type": "turn_ended", "outcome": "completed"}])
         self.start_leader(SID)
-        for word, mode in (("on", "bypassPermissions"), ("off", "default")):
-            self.run_main(["send", SID], {"text": "/always-approve " + word})
-            self.assertEqual(self.h.gk_mode(SID, self.files[SID]), mode)
+        self.h.gk_remember(self.h.GK_MODES_PATH, SID, "default")
+        for text, on in (("/always-approve on", True), ("/always-approve off", False), ("/always-approve", True),
+                         ("/yolo", False)):
+            with self.subTest(text=text):
+                self.leader.got.clear()
+                self.run_main(["send", SID], {"text": text})
+                # Grok itself turns it on whatever the command says.
+                self.assertEqual(self.mode_calls()[-1], (on, False))
+                m = self.leader.methods()
+                self.assertGreater(len(m) - m[::-1].index("_x.ai/yolo_mode_changed") - 1, m.index("session/prompt"))
+                self.events(SID, {"type": "yolo_toggled", "enabled": on})
+                self.assertEqual(self.h.gk_mode(SID, self.files[SID]), "bypassPermissions" if on else "default")
+                self.leader.got.clear()
+                self.run_main(["send", SID], {"text": "go on"})
+                self.assertEqual(self.mode_calls(), [(on, False)])
 
     def test_a_loaded_session_keeps_the_mode_it_is_in(self):
         self.session()

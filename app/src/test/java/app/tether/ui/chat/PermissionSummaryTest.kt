@@ -19,4 +19,11 @@ class PermissionSummaryTest {
     fun otherToolsCarryNoMessage() {
         assertNull(summarizePermission("Bash", "{\"command\":\"ls\"}").message)
     }
+
+    @Test
+    fun aPlanShowsEvenWhenItWasCutOff() {
+        assertEquals("# Title\nDo it", summarizePermission("ExitPlanMode", "{\"plan\":\"# Title\\nDo it\"}").plan)
+        assertEquals("# Title\nDo", summarizePermission("ExitPlanMode", "{\"plan\":\"# Title\\nDo").plan)
+        assertNull(summarizePermission("ExitPlanMode", "{}").plan)
+    }
 }

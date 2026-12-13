@@ -49,4 +49,11 @@ class GrokSessionTest {
         assertEquals(1, state.items.filterIsInstance<ChatItem.AssistantText>().count { it.text == "QUEUEDOK" })
         assertEquals("grok-4.7", state.model)
     }
+
+    @Test
+    fun onlyAModelSwitchIsSentWithoutABubble() {
+        assertTrue(GrokModelCommand.matches("/model grok-4.6"))
+        assertFalse(GrokModelCommand.matches("/model grok 4.6"))
+        assertFalse(GrokModelCommand.matches("/model"))
+    }
 }
