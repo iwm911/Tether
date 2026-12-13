@@ -220,8 +220,8 @@ class TrackedSessionHub(private val hub: SessionHub, private val analytics: Anal
         analytics.track("permission_answered", mapOf("decision" to kind))
     }
 
-    override suspend fun ask(ref: SessionRef, answers: List<AskAnswer>) {
-        hub.ask(ref, answers)
+    override suspend fun ask(ref: SessionRef, answers: List<AskAnswer>, toolUseId: String?) {
+        hub.ask(ref, answers, toolUseId)
         analytics.track("permission_answered", mapOf("decision" to "answer"))
     }
 

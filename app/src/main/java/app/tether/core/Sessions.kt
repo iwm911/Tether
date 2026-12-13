@@ -23,8 +23,20 @@ object Backends {
     const val CLAUDE = "claude"
     /** opencode, through its background service (`opencode service`). */
     const val OPENCODE = "opencode"
+    /** Grok Build, through its own background process (`grok agent --leader`). */
+    const val GROK = "grok"
 
-    fun label(backend: String?): String = if (backend == OPENCODE) "opencode" else "Claude Code"
+    /** The agents other than Claude Code that a session can be started with. */
+    val others = listOf(OPENCODE, GROK)
+
+    fun label(backend: String?): String = when (backend) {
+        OPENCODE -> "opencode"
+        GROK -> "Grok"
+        else -> "Claude Code"
+    }
+
+    /** Who is talking, in a sentence ("Claude has a question"). */
+    fun agentName(backend: String?): String = if (backend in others) label(backend) else "Claude"
 }
 
 @Serializable
@@ -86,6 +98,8 @@ sealed interface SessionPending {
         val toolName: String = "",
         val summary: String = "",
         val inputJson: String = "{}",
+        /** What "don't ask again" allows, in the agent's words, when it is wider than usual (Grok: every command). */
+        val alwaysLabel: String? = null,
         override val kind: String = KIND_PERMISSION,
     ) : SessionPending
 
@@ -154,7 +168,7 @@ data class SessionChild(val id: String = "", val href: String? = null, val kind:
 data class Session(
     val sessionId: String,
     val short: String = sessionId.take(8),
-    /** The agent running it: null / [Backends.CLAUDE] = Claude Code, [Backends.OPENCODE] = opencode. */
+    /** The agent running it: null / [Backends.CLAUDE] = Claude Code, [Backends.OPENCODE] = opencode, [Backends.GROK] = Grok. */
     val backend: String? = null,
     val cwd: String = "",
     val name: String = "",
@@ -195,6 +209,9 @@ data class Session(
     val isLive: Boolean get() = process == SessionProcess.LIVE
     /** An opencode session: no terminal behind it, so no keys, Shift+Tab, /btw or message editing. */
     val isOpencode: Boolean get() = backend == Backends.OPENCODE
+    /** A Grok session: like opencode's, but it can be stopped and its model changed. */
+    val isGrok: Boolean get() = backend == Backends.GROK
+    val agentName: String get() = Backends.agentName(backend)
     /** Name, else the first prompt, else the project folder. */
     val title: String
         get() = name.trim().ifEmpty { null }
@@ -383,7 +400,7 @@ data class NewSessionRequest(
     val trust: Boolean = false,
     /** Tell Claude it can show images and Markdown files on the phone (Settings › Let Claude show files). */
     val showFiles: Boolean = false,
-    /** The agent to start: null = Claude Code, [Backends.OPENCODE] = opencode. */
+    /** The agent to start: null = Claude Code, [Backends.OPENCODE] = opencode, [Backends.GROK] = Grok. */
     val backend: String? = null,
 )
 
@@ -431,7 +448,9 @@ sealed interface SessionEvent {
     val title: String
 
     /** A session started waiting for the user (permission, question or dialog). */
-    data class NeedsYou(override val ref: SessionRef, override val title: String, val pending: SessionPending?, val waitingFor: String?) : SessionEvent
+    data class NeedsYou(override val ref: SessionRef, override val title: String, val pending: SessionPending?, val waitingFor: String?,
+        /** [Session.backend]: who the notification names. */
+        val backend: String? = null) : SessionEvent
     /** A working session finished its turn. */
     data class TurnDone(override val ref: SessionRef, override val title: String, val snippet: String?) : SessionEvent
     data class Failed(override val ref: SessionRef, override val title: String, val detail: String?) : SessionEvent

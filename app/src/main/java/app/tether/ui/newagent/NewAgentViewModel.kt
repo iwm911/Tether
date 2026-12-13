@@ -62,17 +62,26 @@ data class NewAgentUiState(
     val error: String? = null,
     /** Claude Code does not trust this folder yet (`EUNTRUSTED`): ask before marking it trusted. */
     val trustPrompt: String? = null,
-    /** The agent to start: null = Claude Code, [Backends.OPENCODE] = opencode. */
+    /** The agent to start: null = Claude Code, else one of [Backends.others]. */
     val backend: String? = null,
 ) {
     val connection: Connection? get() = connections.firstOrNull { it.id == connectionId }
-    val opencode: Boolean get() = backend == Backends.OPENCODE
-    /** The machine had opencode's service running when last probed: offer the agent choice. */
-    val offersOpencode: Boolean get() = connection?.lastOpencodeVersion != null || opencode
+    /** The agents other than Claude Code the machine had when last probed (and the chosen one): offered when any. */
+    val otherAgents: List<String>
+        get() = Backends.others.filter {
+            it == backend || when (it) {
+                Backends.OPENCODE -> connection?.lastOpencodeVersion
+                else -> connection?.lastGrokVersion
+            } != null
+        }
 }
 
-/** The permission modes an opencode session can start in (it has no accept-edits or auto mode). */
-val OpencodeModes = listOf(PermissionMode.DEFAULT, PermissionMode.PLAN, PermissionMode.BYPASS)
+/** The permission modes a session of [backend] can start in. */
+internal fun modesOf(backend: String?): List<PermissionMode> = when (backend) {
+    Backends.OPENCODE -> listOf(PermissionMode.DEFAULT, PermissionMode.PLAN, PermissionMode.BYPASS)
+    Backends.GROK -> listOf(PermissionMode.DEFAULT, PermissionMode.PLAN, PermissionMode.AUTO, PermissionMode.BYPASS)
+    else -> PermissionMode.entries
+}
 
 sealed interface NewAgentEvent {
     data class Started(val ref: SessionRef) : NewAgentEvent
@@ -108,16 +117,16 @@ internal fun newSessionRequest(
     showFiles: Boolean = false,
     backend: String? = null,
 ): NewSessionRequest {
-    val opencode = backend == Backends.OPENCODE
+    val other = backend in Backends.others
     return NewSessionRequest(
         cwd = cwd,
         prompt = prompt.trim(),
         model = model.trim().takeIf { it.isNotEmpty() && it != "default" },
         permissionMode = mode.cli.takeIf { it != PermissionMode.DEFAULT.cli },
-        // Folder trust and the show-files prompt are Claude Code's own.
-        trust = trust && !opencode,
-        showFiles = showFiles && !opencode,
-        backend = backend.takeIf { opencode },
+        // Folder trust is Claude Code's own; opencode takes no extra instructions.
+        trust = trust && !other,
+        showFiles = showFiles && backend != Backends.OPENCODE,
+        backend = backend.takeIf { other },
     )
 }
 
@@ -165,7 +174,7 @@ class NewAgentViewModel(
 
     /**
      * The model choices of the chosen machine and agent: Claude Code's /model list (empty until known, the step then
-     * shows [FallbackModels]), or opencode's models.
+     * shows [FallbackModels]), or the other agent's models.
      */
     val models: StateFlow<List<ModelOption>> =
         viewModelScope.modelsFor(container.sessions, form.map { it.connectionId }, form.map { it.backend })
@@ -208,16 +217,16 @@ class NewAgentViewModel(
             else -> NewAgentPrefs.folder(ctx, id) ?: conn?.defaultCwd
         }
         form.update {
-            // opencode only where it runs; its model ids mean nothing to another machine's opencode or Claude Code.
-            val keepOpencode = it.backend == Backends.OPENCODE && it.connectionId == id
+            // Another agent only where it runs; its model ids mean nothing to another machine's or to Claude Code.
+            val keepAgent = it.backend != null && it.connectionId == id
             it.copy(
                 connectionId = id,
                 cwd = explicit,
                 cwdSuggested = false,
                 projects = Loadable.Loading,
                 error = null,
-                backend = if (keepOpencode) it.backend else null,
-                model = if (it.backend == Backends.OPENCODE && !keepOpencode) {
+                backend = if (keepAgent) it.backend else null,
+                model = if (it.backend != null && !keepAgent) {
                     NewAgentPrefs.model(ctx, container.settings.settings.value.defaultModel)
                 } else it.model,
             )
@@ -267,14 +276,14 @@ class NewAgentViewModel(
 
     fun selectModel(value: String) = form.update { it.copy(model = value) }
 
-    /** Claude Code (null) or opencode: the model goes back to the agent's default, the mode to one it has. */
+    /** Claude Code (null) or another agent: the model goes back to the agent's default, the mode to one it has. */
     fun selectBackend(backend: String?) = form.update { f ->
-        val b = backend.takeIf { it == Backends.OPENCODE }
+        val b = backend.takeIf { it in Backends.others }
         if (b == f.backend) f
         else if (b == null) {
             val settings = container.settings.settings.value
             f.copy(backend = null, model = NewAgentPrefs.model(ctx, settings.defaultModel), error = null)
-        } else f.copy(backend = b, model = "default", mode = f.mode.takeIf { it in OpencodeModes } ?: PermissionMode.DEFAULT, error = null)
+        } else f.copy(backend = b, model = "default", mode = f.mode.takeIf { it in modesOf(b) } ?: PermissionMode.DEFAULT, error = null)
     }
 
     fun selectMode(mode: PermissionMode) = form.update { it.copy(mode = mode) }
@@ -349,7 +358,7 @@ class NewAgentViewModel(
         s.connectionId == null -> "Choose a machine"
         s.cwd == null -> if (s.resolvingCwd) "Finding a folder…" else "Choose a folder"
         s.processingImages > 0 -> "Preparing images…"
-        prompt.text.isBlank() -> if (s.opencode) "Tell opencode what to do" else "Tell Claude what to do"
+        prompt.text.isBlank() -> "Tell ${Backends.agentName(s.backend)} what to do"
         else -> null
     }
 
@@ -365,8 +374,8 @@ class NewAgentViewModel(
                     when (res) {
                         is NewSessionResult.Started -> {
                             val settings = container.settings.settings.value
-                            // opencode's model ids mean nothing to Claude Code: only its own choices are remembered.
-                            if (!s.opencode) {
+                            // Another agent's model ids mean nothing to Claude Code: only its own choices are remembered.
+                            if (s.backend == null) {
                                 NewAgentPrefs.rememberChoices(ctx, conn, cwd, s.model, s.mode.cli, settings.defaultModel, settings.defaultPermissionMode)
                             }
                             events.trySend(NewAgentEvent.Started(SessionRef(conn, res.session.sessionId)))

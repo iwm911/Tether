@@ -1,5 +1,7 @@
 package app.tether.ui.home
 
+import app.tether.core.AuthMethod
+import app.tether.core.Connection
 import app.tether.core.Holder
 import app.tether.core.PermissionMode
 import app.tether.core.Session
@@ -7,6 +9,8 @@ import app.tether.core.Backends
 import app.tether.core.SessionPending
 import app.tether.core.SessionRef
 import app.tether.core.SessionState
+import app.tether.ui.newagent.NewAgentUiState
+import app.tether.ui.newagent.modesOf
 import app.tether.ui.newagent.newSessionRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -265,5 +269,29 @@ class SessionListTest {
         assertFalse(r.trust)
         assertFalse(r.showFiles)
         assertNull(newSessionRequest("/p", "go", "default", PermissionMode.DEFAULT, trust = false).backend)
+    }
+
+    @Test
+    fun grokRequestAndModes() {
+        val r = newSessionRequest("/p", "go", "grok-4.6", PermissionMode.AUTO, trust = true, showFiles = true, backend = Backends.GROK)
+        assertEquals(listOf(Backends.GROK, "grok-4.6", "auto"), listOf(r.backend, r.model, r.permissionMode))
+        assertFalse(r.trust)
+        assertTrue(r.showFiles)
+        assertEquals(listOf("default", "plan", "auto", "bypassPermissions"), modesOf(Backends.GROK).map { it.cli })
+        assertFalse(PermissionMode.AUTO in modesOf(Backends.OPENCODE))
+        assertEquals(PermissionMode.entries, modesOf(null))
+    }
+
+    @Test
+    fun theAgentsAMachineHasAreOffered() {
+        fun offered(opencode: String?, grok: String?, chosen: String? = null) = NewAgentUiState(
+            connections = listOf(
+                Connection("m", "m", "h", 22, "u", AuthMethod.Password, createdAt = 0, lastOpencodeVersion = opencode, lastGrokVersion = grok),
+            ), connectionId = "m", backend = chosen,
+        ).otherAgents
+        assertEquals(emptyList<String>(), offered(null, null))
+        assertEquals(listOf(Backends.GROK), offered(null, "1.0.112"))
+        assertEquals(listOf(Backends.OPENCODE, Backends.GROK), offered("2.3.2", "1.0.112"))
+        assertEquals(listOf(Backends.GROK), offered(null, null, Backends.GROK))
     }
 }

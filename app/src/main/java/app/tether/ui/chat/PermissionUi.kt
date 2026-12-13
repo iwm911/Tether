@@ -90,6 +90,7 @@ import app.tether.core.WorkflowMeta
 import app.tether.core.parseSendMessage
 import app.tether.ui.chat.render.CodeBlock
 import app.tether.ui.chat.render.ToolPresentation
+import app.tether.ui.chat.render.partialString
 import app.tether.ui.components.CodeChip
 import app.tether.ui.components.PrimaryButton
 import app.tether.ui.components.SecondaryButton
@@ -128,6 +129,8 @@ internal data class PermissionSummary(
     val fields: List<Pair<String, String>> = emptyList(),
     /** A message to another session (`SendMessage`): the panel shows it as the message it is. */
     val message: SendMessageInput? = null,
+    /** A plan to approve: shown as prose. */
+    val plan: String? = null,
 )
 
 private val PermJson = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -167,6 +170,12 @@ internal fun summarizePermission(toolName: String, inputJson: String): Permissio
     val target = label?.target.orEmpty()
     val icon = label?.icon
     return when (toolName) {
+        "ExitPlanMode" -> PermissionSummary(
+            note = "The plan is empty", // shows when there is none
+            action = "go ahead with this plan?", verb = verb, target = target, icon = icon,
+            // Long plans come cut off, which leaves the JSON open.
+            plan = obj.str("plan") ?: partialString(inputJson, "plan")?.takeIf { it.isNotBlank() },
+        )
         "Bash", "BashOutput" -> PermissionSummary(
             action = "run a command", verb = verb, target = target.ifEmpty { obj.str("command").orEmpty() }, icon = icon,
             command = obj.str("command"), note = obj.str("description"),
@@ -364,12 +373,13 @@ fun PermissionCard(
     if (item.toolName == app.tether.core.ASK_USER_QUESTION) {
         // The picker lives in the decision panel; the history keeps one quiet line.
         val q = remember(item.inputJson) { app.tether.core.AskQuestions.parse(item.inputJson).questions.firstOrNull()?.question }
+        val agent = LocalAgentName.current
         Row(modifier.fillMaxWidth().padding(horizontal = Space.gutter, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Rounded.QuestionAnswer, contentDescription = null, tint = TetherTheme.colors.clay, modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(8.dp))
             Text(
                 when (item.state) {
-                    PermissionState.PENDING -> "Claude asked" + (q?.let { ": $it" } ?: " a question")
+                    PermissionState.PENDING -> "$agent asked" + (q?.let { ": $it" } ?: " a question")
                     PermissionState.DENIED -> "Question skipped"
                     PermissionState.CANCELLED -> "Question withdrawn"
                     else -> "Answered" + (q?.let { ": $it" } ?: "")
@@ -604,8 +614,9 @@ private fun DecisionBody(
                     modifier = Modifier.padding(start = 28.dp),
                 )
             }
-            if (message?.text != null) {
-                MessagePreview(message.text, expanded = codeOpen, onToggle = { haptics.tick(); codeOpen = !codeOpen }, modifier = Modifier.padding(top = 12.dp))
+            val prose = message?.text ?: summary.plan
+            if (prose != null) {
+                MessagePreview(prose, expanded = codeOpen, onToggle = { haptics.tick(); codeOpen = !codeOpen }, modifier = Modifier.padding(top = 12.dp))
             } else {
                 PanelCode(summary, expanded = codeOpen, onToggle = { haptics.tick(); codeOpen = !codeOpen }, modifier = Modifier.padding(top = 12.dp))
             }
@@ -633,7 +644,7 @@ private fun DecisionBody(
                     TetherTextField(
                         value = feedback,
                         onValueChange = { feedback = it },
-                        label = "Tell Claude what to do instead",
+                        label = "Tell ${LocalAgentName.current} what to do instead",
                         placeholder = if (message != null) "e.g. Wait until the tests pass, then send it" else "e.g. Use the staging database, not prod",
                         singleLine = false,
                         minLines = 2,
@@ -663,7 +674,7 @@ private fun DecisionBody(
                 modifier = Modifier.weight(1f),
             )
             PrimaryButton(
-                if (message != null) "Send" else "Allow once",
+                if (message != null) "Send" else if (item.toolName == "ExitPlanMode") "Approve" else "Allow once",
                 onClick = { haptics.confirm(); pressed = "allow"; onRespond(item.requestId, PermissionDecision.Allow()) },
                 enabled = !responding,
                 loading = responding && pressed == "allow",

@@ -168,7 +168,8 @@ object SessionProtocol {
         toolUseId?.takeIf { it.isNotBlank() }?.let { put("toolUseId", it) }
     }.toString()
 
-    fun askBody(answers: List<AskAnswer>): String = buildJsonObject {
+    fun askBody(answers: List<AskAnswer>, toolUseId: String? = null): String = buildJsonObject {
+        toolUseId?.let { put("toolUseId", it) }
         put("answers", buildJsonArray {
             for (a in answers) add(buildJsonObject {
                 put("choices", JsonArray(a.choices.map { JsonPrimitive(it) }))

@@ -78,7 +78,7 @@ class HomeViewModelTest {
             answerGate?.await()
             answerFails?.let { throw it }
         }
-        override suspend fun ask(ref: SessionRef, answers: List<AskAnswer>) = error("unused")
+        override suspend fun ask(ref: SessionRef, answers: List<AskAnswer>, toolUseId: String?) = error("unused")
         override suspend fun interrupt(ref: SessionRef) = error("unused")
         override suspend fun stop(ref: SessionRef) = error("unused")
         override suspend fun remove(ref: SessionRef) = error("unused")

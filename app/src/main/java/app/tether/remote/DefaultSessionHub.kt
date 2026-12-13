@@ -58,6 +58,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
 
+/** What the helper takes as a model switch; anything else goes to Grok as a message. */
+internal val GrokModelCommand = Regex("/model\\s+\\S+")
+
 /**
  * [SessionHub] over the helper's one-session commands ([SessionRemote]).
  *
@@ -526,7 +529,9 @@ class DefaultSessionHub(
         val paths = upload(ref.connectionId, images)
         val conv = synchronized(convs) { convs.entries.firstOrNull { it.key.ref == ref && it.key.agentId == null }?.value }
         val busy = session(ref)?.state == SessionState.WORKING
-        val local = conv?.let { c -> synchronized(c.lock) { c.reducer.addOptimisticUser(text, images.size, queued = busy) }.also { c.bump() } }
+        // Grok's model switch leaves nothing in its transcript: shown, it would stay there as a message never read.
+        val silent = session(ref)?.isGrok == true && GrokModelCommand.matches(text.trim())
+        val local = conv?.takeIf { !silent }?.let { c -> synchronized(c.lock) { c.reducer.addOptimisticUser(text, images.size, queued = busy) }.also { c.bump() } }
         try {
             return remote.send(ref.connectionId, ref.sessionId, text, paths)
         } catch (e: Throwable) {
@@ -549,8 +554,8 @@ class DefaultSessionHub(
         mergeSession(remote.answer(ref.connectionId, ref.sessionId, decision, message, toolUseId).ofMachine(ref))
     }
 
-    override suspend fun ask(ref: SessionRef, answers: List<AskAnswer>) {
-        mergeSession(remote.ask(ref.connectionId, ref.sessionId, answers).ofMachine(ref))
+    override suspend fun ask(ref: SessionRef, answers: List<AskAnswer>, toolUseId: String?) {
+        mergeSession(remote.ask(ref.connectionId, ref.sessionId, answers, toolUseId).ofMachine(ref))
     }
 
     override suspend fun interrupt(ref: SessionRef) {
@@ -685,7 +690,7 @@ class SessionTransitions {
                 val id = next.pending?.identity ?: next.waitingFor ?: "needs-you"
                 if (announced[ref] != id) {
                     announced[ref] = id
-                    out += SessionEvent.NeedsYou(ref, next.title, next.pending, next.waitingFor)
+                    out += SessionEvent.NeedsYou(ref, next.title, next.pending, next.waitingFor, next.backend)
                 }
             }
             prev == null || firstSight -> Unit

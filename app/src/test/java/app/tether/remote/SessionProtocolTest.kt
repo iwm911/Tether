@@ -314,6 +314,7 @@ class SessionProtocolTest {
             obj("""{"answers":[{"choices":[0,2],"other":null},{"choices":[],"other":"Redis"}]}"""),
             obj(SessionProtocol.askBody(listOf(AskAnswer(listOf(0, 2)), AskAnswer(emptyList(), " Redis ")))),
         )
+        assertEquals(obj("""{"toolUseId":"call-q","answers":[]}"""), obj(SessionProtocol.askBody(emptyList(), "call-q")))
     }
 
     @Test

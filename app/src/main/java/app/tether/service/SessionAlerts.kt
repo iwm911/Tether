@@ -72,7 +72,7 @@ object SessionAlerts {
             pending.summary.isBlank() -> pending.toolName
             else -> "${pending.toolName}: ${pending.summary}"
         }
-        is SessionPending.Question -> pending.summary.ifBlank { "Claude asked a question" }
+        is SessionPending.Question -> pending.summary.ifBlank { "It asked a question" }
         is SessionPending.Dialog -> listOf(pending.title, pending.body.lineSequence().firstOrNull { it.isNotBlank() }?.trim())
             .filter { !it.isNullOrBlank() }.joinToString(" · ").ifEmpty { "A dialog is open" }
         null -> waitingFor?.takeIf { it.isNotBlank() } ?: "Waiting for you"

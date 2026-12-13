@@ -199,7 +199,7 @@ interface SessionRemote {
      * code `ESTALE` when a different prompt is open now.
      */
     suspend fun answer(connectionId: String, sessionId: String, decision: SessionDecision, message: String? = null, toolUseId: String? = null): Session
-    suspend fun ask(connectionId: String, sessionId: String, answers: List<AskAnswer>): Session
+    suspend fun ask(connectionId: String, sessionId: String, answers: List<AskAnswer>, toolUseId: String? = null): Session
     suspend fun interrupt(connectionId: String, sessionId: String): Session
     /** `/btw`: Claude answers [question] (Markdown) from the session's context; nothing is added to the conversation. */
     suspend fun btw(connectionId: String, sessionId: String, question: String): String =
@@ -219,7 +219,7 @@ interface SessionRemote {
     suspend fun listCommands(connectionId: String, cwd: String): List<SlashCommand> = emptyList()
     /** Claude Code's `/model` choices on the machine, for its account (empty when unknown). */
     suspend fun listModels(connectionId: String): List<ModelOption> = emptyList()
-    /** Models / commands of another agent on the machine ([Backends.OPENCODE]); empty when unknown. */
+    /** Models / commands of another agent on the machine ([Backends.others]); empty when unknown. */
     suspend fun listBackendModels(connectionId: String, backend: String): List<ModelOption> = emptyList()
     suspend fun listBackendCommands(connectionId: String, cwd: String, backend: String): List<SlashCommand> = emptyList()
 }
@@ -258,7 +258,7 @@ interface SessionHub {
     suspend fun setMode(ref: SessionRef, mode: String?): String? = throw UnsupportedOperationException("setMode")
     /** Answers the open permission prompt; [toolUseId] guards against answering a newer prompt (`ESTALE`). */
     suspend fun answer(ref: SessionRef, decision: SessionDecision, message: String? = null, toolUseId: String? = null)
-    suspend fun ask(ref: SessionRef, answers: List<AskAnswer>)
+    suspend fun ask(ref: SessionRef, answers: List<AskAnswer>, toolUseId: String? = null)
     /** Esc: interrupts the current turn, keeps the session. */
     suspend fun interrupt(ref: SessionRef)
     /** `/btw` side question (wakes a retired session); returns Claude's answer in Markdown. See [SessionRemote.btw]. */

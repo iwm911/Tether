@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import app.tether.core.Backends
 import app.tether.core.AskQuestions
 import app.tether.core.Connection
 import app.tether.core.Session
@@ -92,10 +93,10 @@ fun InTerminalMark(modifier: Modifier = Modifier) {
     MiniBadge("in terminal", TetherTheme.colors.info, modifier, icon = Icons.Rounded.Terminal)
 }
 
-/** The small "opencode" mark: the session runs in opencode, not Claude Code. */
+/** The small "opencode" / "grok" mark: the session runs in that agent, not Claude Code. */
 @Composable
-fun OpencodeMark(modifier: Modifier = Modifier) {
-    MiniBadge("opencode", TetherTheme.colors.faint, modifier, mono = true)
+fun AgentMark(backend: String, modifier: Modifier = Modifier) {
+    MiniBadge(backend, TetherTheme.colors.faint, modifier, mono = true)
 }
 
 /**
@@ -165,9 +166,9 @@ fun SessionCard(
                     Spacer(Modifier.width(8.dp))
                     InTerminalMark()
                 }
-                if (session.isOpencode) {
+                session.backend?.takeIf { it in Backends.others }?.let {
                     Spacer(Modifier.width(8.dp))
-                    OpencodeMark()
+                    AgentMark(it)
                 }
             }
             if (needsYou) {
@@ -200,7 +201,7 @@ private fun NeedsYouBody(session: Session, decided: Boolean?, onOpen: () -> Unit
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(toolIcon(pending.toolName), null, tint = warning, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("Claude " + permissionVerb(pending.toolName), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(session.agentName + " " + permissionVerb(pending.toolName), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (pending.summary.isNotBlank()) {
                 Spacer(Modifier.height(6.dp))
@@ -211,7 +212,7 @@ private fun NeedsYouBody(session: Session, decided: Boolean?, onOpen: () -> Unit
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.QuestionAnswer, null, tint = TetherTheme.colors.clay, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(if (session.isOpencode) "opencode has a question" else "Claude has a question", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${session.agentName} has a question", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             val q = runCatching { AskQuestions.parse(pending.inputJson).questions.firstOrNull()?.question }.getOrNull() ?: pending.summary
             if (q.isNotBlank()) {
@@ -245,7 +246,7 @@ private fun NeedsYouBody(session: Session, decided: Boolean?, onOpen: () -> Unit
             }
         } else {
             Text(
-                session.waitingFor?.takeIf { it.isNotBlank() }?.let { "Waiting for $it" } ?: "Claude is waiting for you.",
+                session.waitingFor?.takeIf { it.isNotBlank() }?.let { "Waiting for $it" } ?: "${session.agentName} is waiting for you.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -279,7 +280,7 @@ private fun NeedsYouBody(session: Session, decided: Boolean?, onOpen: () -> Unit
                     Icon(if (d) Icons.Rounded.Check else Icons.Rounded.Block, null, tint = c, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(10.dp))
                     Text(
-                        if (d) "Allowed · Claude is continuing" else "Denied · Claude will find another way",
+                        if (d) "Allowed · ${session.agentName} is continuing" else "Denied · ${session.agentName} will find another way",
                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         color = c,
                     )

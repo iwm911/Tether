@@ -356,6 +356,7 @@ internal class ConnectionEditorViewModel(
             lastHostname = probe?.hostname ?: o?.lastHostname,
             lastPlan = o?.lastPlan,
             lastOpencodeVersion = if (probe != null) probe.opencodeVersion else o?.lastOpencodeVersion,
+            lastGrokVersion = if (probe != null) probe.grokVersion else o?.lastGrokVersion,
         )
     }
 

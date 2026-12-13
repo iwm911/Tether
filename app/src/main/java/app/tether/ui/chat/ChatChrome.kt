@@ -361,7 +361,7 @@ internal fun LinkBanner(link: LinkState, streamError: String?, loading: Boolean,
                 tint = TetherTheme.colors.info,
                 leading = { CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.8.dp, color = TetherTheme.colors.info) },
                 title = if (k.first) "Connecting to ${machineName ?: "machine"}…" else "Reconnecting…",
-                detail = if (k.first) null else "Claude keeps working on the machine meanwhile",
+                detail = if (k.first) null else "${LocalAgentName.current} keeps working on the machine meanwhile",
             )
             is BannerKind.Failed -> BannerRow(
                 tint = TetherTheme.colors.danger,
@@ -470,6 +470,7 @@ internal fun BannerRow(
 
 @Composable
 internal fun ReadyEmpty(cwd: String?, machineName: String?) {
+    val agent = LocalAgentName.current
     Column(
         Modifier.fillMaxWidth().padding(horizontal = Space.xxl, vertical = 56.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -479,7 +480,7 @@ internal fun ReadyEmpty(cwd: String?, machineName: String?) {
         Text("Ready when you are", style = MaterialTheme.typography.headlineSmall, color = MaterialTheme.colorScheme.onBackground)
         Text(
             buildString {
-                append("Claude is waiting")
+                append("$agent is waiting")
                 if (cwd != null) append(" in ${prettyPath(cwd, maxLen = 32)}")
                 if (machineName != null) append(" on $machineName")
                 append(". Type / for commands.")

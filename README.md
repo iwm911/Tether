@@ -195,6 +195,11 @@ Found a security issue? Please report it
   you can open read-only, background tasks, and messages to and from other sessions.
 - **Terminal sessions too.** A `claude` session open in a terminal on the computer is listed with its
   live transcript; type `/bg` there to continue it from the phone.
+- **opencode and Grok sessions too.** On a machine that runs opencode's background service or has
+  xAI's [Grok Build](https://docs.x.ai/build/overview) CLI (1.0.112 or later) installed, their
+  sessions are in the same list, marked `opencode` or `grok`, and the new-session screen lets you pick
+  the agent. Approvals, questions and plans work the same way. A Grok session starts in the mode you
+  pick on the phone whatever Grok's own config says, and goes back to it when it wakes.
 - **Switch Claude accounts per machine.** Each machine remembers every account it has been signed in
   with; pick another one and Claude Code there uses it, with no new sign-in. Add an account from the
   phone: open the sign-in page, paste the code.

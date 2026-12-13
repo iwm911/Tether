@@ -9,6 +9,7 @@ import app.tether.core.LinkState
 import app.tether.core.PeerDirection
 import app.tether.core.PeerMessage
 import app.tether.core.PermissionState
+import app.tether.core.PermissionSuggestion
 import app.tether.core.RunStatus
 import app.tether.core.Session
 import app.tether.core.SessionLive
@@ -386,7 +387,8 @@ class SessionReducer(
                 inputJson = input.ifBlank { "{}" },
                 description = summary.ifBlank { null },
                 blockedPath = null,
-                suggestions = emptyList(),
+                // Any suggestion answers "allow always"; without a label of its own the app words it.
+                suggestions = listOfNotNull((p as? SessionPending.Permission)?.alwaysLabel?.let { PermissionSuggestion("{}", it) }),
                 state = PermissionState.PENDING,
             ),
         )

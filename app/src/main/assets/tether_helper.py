@@ -65,6 +65,15 @@ opencode
     (plan | bypassPermissions)} starts one. models / commands take --backend opencode. key, btw and rewind are
     refused (EINVAL): they need Claude Code's terminal.
 
+Grok Build
+    When the `grok` CLI is installed, its sessions (uuids found in ~/.grok/sessions, Session.backend "grok") are
+    listed too (a permission's pending may carry alwaysLabel: what allow_always allows), and the same commands take their ids: rm only hides, stop unloads, send "/model X" switches the
+    model. new with stdin {backend: "grok", cwd, prompt, model?, permissionMode? (default | plan | auto |
+    bypassPermissions), showFiles?} starts one in Grok's background process (its leader), which is started when
+    needed. models / commands take --backend grok. One open in a plain `grok` in a terminal is read-only (EHELD).
+    answer and ask must carry the prompt's toolUseId; answer "deny" skips a question. key, btw and rewind are
+    refused (EINVAL).
+
 Older helpers kept Tether's own runs in ~/.tether/runs/; this one ignores that folder. Those
 conversations are ordinary Claude Code sessions and show up through their transcripts.
 """
@@ -412,8 +421,9 @@ def cmd_probe(opts):
     except HelperError as e:
         problem = str(e)
     oc_ver = oc_version() if oc_endpoint() else None
-    if oc_ver and not path:
-        problem = None  # an opencode-only machine is fine: its sessions work without Claude Code
+    gk_ver = gk_version()
+    if (oc_ver or gk_ver) and not path:
+        problem = None  # a machine with only opencode or Grok is fine: their sessions work without Claude Code
     uname = platform.uname()
     os_name = uname[0]
     if os_name == "Linux":
@@ -439,6 +449,8 @@ def cmd_probe(opts):
         "daemon": dict((k, v) for k, v in daemon_status().items() if k in ("running", "proto", "version", "auth")),
         # opencode's background service, when it runs here (its sessions are listed next to Claude Code's).
         "opencodeVersion": oc_ver,
+        # Grok Build, when it is installed (its sessions are listed too).
+        "grokVersion": gk_ver,
     })
     try:
         with accounts_lock():
@@ -2026,6 +2038,8 @@ def cmd_commands(opts):
     Cached per folder for a few minutes."""
     if opts.get("backend") == OC_BACKEND:
         return emit({"commands": oc_commands(opts.get("cwd") and os.path.abspath(os.path.expanduser(opts["cwd"])))})
+    if opts.get("backend") == GK_BACKEND:
+        return emit({"commands": gk_commands(opts.get("cwd") and os.path.abspath(os.path.expanduser(opts["cwd"])))})
     cwd = os.path.abspath(os.path.expanduser(opts.get("cwd") or HOME))
     if not os.path.isdir(cwd):
         cwd = HOME
@@ -2148,6 +2162,8 @@ def cmd_models(opts):
     changes (or 12 hours pass). Falls back to the aliases plus the account's cached extra models."""
     if opts.get("backend") == OC_BACKEND:
         return emit({"models": oc_models(), "source": OC_BACKEND})
+    if opts.get("backend") == GK_BACKEND:
+        return emit({"models": gk_models(), "source": GK_BACKEND})
     cache_path = os.path.join(CACHE_DIR, "models.json")
     try:
         path, login_path = resolve_claude(opts.get("claude"))
@@ -4398,6 +4414,7 @@ def cmd_sessions_v2(opts):
     out = build_sessions(Sources(), facts, opts.get("cwd"), limit, int_opt(opts, "before"))
     facts.save()
     out = merge_sessions(out, oc_sessions(opts.get("cwd"), limit, int_opt(opts, "before")), limit)
+    out = merge_sessions(out, gk_sessions(opts.get("cwd"), limit, int_opt(opts, "before")), limit)
     emit({"sessions": out})
 
 
@@ -4486,6 +4503,8 @@ def cmd_watch_v2(opts):
     records_ok = 0.0
     claude_sessions = []
     oc_list, oc_json, last_oc, oc_ok = [], None, 0.0, 0.0
+    grok = GkWatch(want_cwd, limit)
+    gk_list = grok.first(0.7)  # a slow one comes as a change later: Claude Code's list never waits for it
     while True:
         t = time.time()
         oc_changed = False
@@ -4499,6 +4518,8 @@ def cmd_watch_v2(opts):
             j = json.dumps(fresh_oc, sort_keys=True)
             if j != oc_json:
                 oc_list, oc_json, oc_changed = fresh_oc, j, True
+        fresh_gk = grok.list
+        gk_changed, gk_list = fresh_gk != gk_list, fresh_gk
         sig = watch_signature(want_cwd)
         if t - last_records >= 5 or sig != last_sig:
             fresh = daemon_records()
@@ -4507,13 +4528,13 @@ def cmd_watch_v2(opts):
                 records, records_ok = fresh, t
             elif t - records_ok > WATCH_RECORDS_STALE:
                 records = None  # down for a while: registry_records stand in (see Sources)
-        if sig != last_sig or t - last_build >= 10 or last is None or oc_changed:
+        if sig != last_sig or t - last_build >= 10 or last is None or oc_changed or gk_changed:
             if sig != last_sig or t - last_build >= 10 or last is None:
                 last_sig = sig
                 last_build = t
                 src = Sources(daemon=False, records=records)
                 claude_sessions = build_sessions(src, facts, want_cwd, limit)
-            sessions = merge_sessions(claude_sessions, oc_list, limit)
+            sessions = merge_sessions(merge_sessions(claude_sessions, oc_list, limit), gk_list, limit)
             cur = collections.OrderedDict((s["sessionId"], json.dumps(s, ensure_ascii=False, separators=(",", ":")))
                                           for s in sessions)
             if last is None:
@@ -5925,6 +5946,8 @@ def cmd_new(opts):
     req = read_request()
     if req.get("backend") == OC_BACKEND:
         return emit(oc_new(req))
+    if req.get("backend") == GK_BACKEND:
+        return emit(gk_new(req))
     cwd = session_cwd(req.get("cwd"))
     prompt = req.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -8213,6 +8236,1337 @@ def oc_command(cmd, sid, opts):
         raise HelperError("Unknown command: %s" % cmd)
 
 
+# ───────────────────────────────────────── Grok Build ─────────────────────────────────────────
+#
+# Grok (the `grok` CLI, 1.x) keeps every session on disk (~/.grok/sessions/<folder>/<uuid>/) and can run them in a
+# shared background process, its "leader", that clients talk to over ACP (JSON-RPC on the stdin/stdout of
+# `grok agent --leader stdio`). What Tether reads comes from disk: the list (summary.json), whether a turn runs or
+# waits (events.jsonl) and the conversation (updates.jsonl, turned into Claude Code transcript lines). What it
+# does, and what only the leader knows (the open question, the reply being written), goes through the leader. A
+# turn survives its client leaving, so a command connects, does one thing and disconnects.
+#
+#  * Only new / send start the leader. Listing never does: it connects only to a leader that is already up, and
+#    only while a session waits on something (a lingering client would restart a leader the user killed).
+#  * A session open in a plain `grok` in a terminal lives in that process: watch-only here, like Claude Code's.
+#    Loading it in the leader too would split the conversation.
+#  * A new client's session takes its permission mode from Grok's config and even Claude Code's settings
+#    (defaultMode), so the mode chosen on the phone is always set explicitly, and again when the session wakes.
+
+GK_BACKEND = "grok"
+GK_SESSION_COMMANDS = OC_SESSION_COMMANDS
+GK_TIMEOUT = 15
+GK_POLL_TIMEOUT = 4
+GK_MODES_PATH = os.path.join(TETHER_DIR, "grok_modes.json")      # sid -> permission mode picked on the phone
+GK_REMOVED_PATH = os.path.join(TETHER_DIR, "grok_removed.json")  # sid -> when it was removed (ms)
+GK_KEPT = 5000  # entries in each
+GK_QUESTION_TOOLS = ("ask_user_question", "exit_plan_mode")
+
+
+class GkUnavailable(HelperError):
+    code = "ENODAEMON"
+
+
+def gk_home():
+    return os.environ.get("GROK_HOME") or os.path.join(HOME, ".grok")
+
+
+def gk_binary():
+    dirs = [os.path.join(gk_home(), "bin")] + (os.environ.get("PATH") or "").split(os.pathsep)
+    dirs += [os.path.join(HOME, ".local", "bin"), "/usr/local/bin", "/opt/homebrew/bin"]
+    for d in dirs:
+        p = os.path.join(d, "grok") if d else None
+        if is_exec(p):
+            return p
+    return None
+
+
+def gk_version():
+    """The installed Grok Build's version, or None. Other programs are called grok too: only an answer like
+    "grok 1.0.112 (…)" next to its home folder counts."""
+    binary = gk_binary()
+    if not binary or not os.path.isdir(gk_home()):
+        return None
+    out, _err, rc = run_cmd([binary, "--version"], timeout=10)
+    m = re.match(r"^grok\s+(\d+\.\S+)", (out or "").strip())
+    return m.group(1) if rc == 0 and m else None
+
+
+def gk_session_dir(sid):
+    """The session's folder, or None when it is not one of Grok's."""
+    sid = (sid or "").strip().lower()
+    if not UUID_RE.match(sid):
+        return None
+    for p in glob.glob(os.path.join(glob.escape(os.path.join(gk_home(), "sessions")), "*", sid, "summary.json")):
+        return os.path.dirname(p)
+    return None
+
+
+def is_gk_session(sid):
+    return gk_session_dir(sid) is not None
+
+
+def gk_require(sid):
+    d = gk_session_dir(sid)
+    if d is None:
+        raise coded_error("No session %s on this machine." % sid, "ENOSESSION")
+    return d
+
+
+# ── the leader ──
+
+def gk_socket():
+    return os.environ.get("GROK_LEADER_SOCKET") or os.path.join(gk_home(), "leader.sock")
+
+
+def gk_leader_up():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2)
+    try:
+        s.connect(gk_socket())
+        return True
+    except (OSError, socket.error):
+        return False
+    finally:
+        s.close()
+
+
+class GkClient(object):
+    """One ACP connection: `grok agent --leader stdio`, which starts the leader when there is none. leader=False
+    asks a private throwaway agent instead (models, commands: nothing that has to live on)."""
+
+    def __init__(self, leader=True, timeout=GK_TIMEOUT):
+        import threading
+        import queue
+        binary = gk_binary()
+        if not binary:
+            raise GkUnavailable("Grok was not found on this machine.")
+        self.timeout = timeout
+        self.n = 0
+        self.inbox = []
+        self.q = queue.Queue()
+        self.empty = queue.Empty
+        self.closed = False
+        env = dict(os.environ)
+        if leader and not gk_leader_up():
+            # The leader inherits this: its tools need the login PATH, which an SSH command doesn't have.
+            env = claude_env(binary, login_shell_env()[1])
+        try:
+            self.p = subprocess.Popen([binary, "agent", "--leader" if leader else "--no-leader", "stdio"],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      cwd=HOME, env=env, start_new_session=True)
+        except OSError as e:
+            raise GkUnavailable("Couldn't run Grok: %s" % e)
+        th = threading.Thread(target=self._read)
+        th.daemon = True
+        th.start()
+        try:
+            self.info = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+            if leader and not gk_leader_up():
+                # Grok refuses its leader under a sandbox profile and runs in this process instead: the work would
+                # die with the connection.
+                raise GkUnavailable("Grok can't run in the background on this machine (a sandbox profile turns that "
+                                    "off), so its sessions can't be driven from the phone.")
+        except Exception:
+            self.close()
+            raise
+
+    def _read(self):
+        try:
+            for raw in self.p.stdout:
+                o = parse_line(raw)
+                if isinstance(o, dict):
+                    self.q.put(o)
+        except Exception:  # noqa -- reported as closed
+            pass
+        self.closed = True
+        self.q.put(None)
+
+    def _write(self, obj):
+        try:
+            self.p.stdin.write((json.dumps(dict(obj, jsonrpc="2.0")) + "\n").encode("utf-8"))
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            raise GkUnavailable("The connection to Grok broke.")
+
+    def request(self, method, params):
+        self.n += 1
+        self._write({"id": self.n, "method": method, "params": params})
+        return self.n
+
+    def notify(self, method, params):
+        self._write({"method": method, "params": params})
+
+    def reply(self, rid, result):
+        self._write({"id": rid, "result": result})
+
+    def _next(self, timeout):
+        try:
+            return self.q.get(timeout=max(0.0, timeout))
+        except self.empty:
+            return False
+
+    def message(self, timeout):
+        """The next thing Grok sent (notification or request), None when nothing came in time."""
+        if self.inbox:
+            return self.inbox.pop(0)
+        return self._next(timeout) or None
+
+    def call(self, method, params, timeout=None):
+        rid = self.request(method, params)
+        end = time.time() + (timeout or self.timeout)
+        while True:
+            o = self._next(end - time.time())
+            if o is None:
+                raise GkUnavailable("Grok closed the connection.")
+            if o is False:
+                raise coded_error("Grok did not answer in time.", "ETIMEOUT")
+            if o.get("id") == rid and "method" not in o:
+                return gk_result(o)
+            self.inbox.append(o)
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except (OSError, ValueError):
+            pass
+        try:
+            self.p.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_a):
+        self.close()
+
+
+def gk_result(o):
+    """The result of a JSON-RPC answer; its error as a HelperError."""
+    err = o.get("error")
+    if isinstance(err, dict):
+        data = err.get("data")
+        msg = data if isinstance(data, str) else (err.get("message") or "the request failed")
+        code = "ENOSESSION" if err.get("code") == -32002 else ("EAUTH" if err.get("code") == -32000 else "EDAEMON")
+        raise coded_error("Grok: %s" % one_line(msg, 300), code)
+    r = o.get("result")
+    return r if isinstance(r, dict) else {}
+
+
+def gk_roster(client):
+    """sid -> {activity, resident, yolo, …} as the leader has it."""
+    r = client.call("_x.ai/sessions/list", {})
+    r = r.get("result") if isinstance(r.get("result"), dict) else r
+    return dict((s["sessionId"], s) for s in r.get("sessions") or [] if isinstance(s, dict) and s.get("sessionId"))
+
+
+def gk_set_mode(client, sid, mode):
+    """Sets how tools are approved. Grok applies it in order, before any prompt sent after it. Note the keys: Grok
+    ignores yoloMode / autoMode here without a word."""
+    client.notify("_x.ai/yolo_mode_changed", {"sessionId": sid, "yolo_mode": mode == "bypassPermissions",
+                                              "auto_mode": mode == "auto"})
+
+
+def gk_mode(sid, d):
+    """The permission mode the session is in as far as Tether can tell: the one picked on the phone, else whether its
+    last turn ran always-approve; None when neither says. Always-approve turned off in a terminal since stays off."""
+    modes = read_json(GK_MODES_PATH, {})
+    mode = modes.get(sid) if isinstance(modes, dict) else None
+    yolo = gk_turn(d)["yolo"]
+    if mode == "bypassPermissions" and yolo is False:
+        return "default"
+    return mode or ("bypassPermissions" if yolo else None)
+
+
+def gk_attach(client, sid, d):
+    """Joins a session (without replaying it). One the leader doesn't hold is woken in the permission mode it last
+    had: without saying so, Grok would wake it in its config's mode, which can be always-approve."""
+    cwd = gk_cwd(d)
+    params = {"sessionId": sid, "cwd": cwd, "mcpServers": []}
+    if (gk_roster(client).get(sid) or {}).get("resident"):
+        client.call("session/resume", params)
+        mode = gk_mode(sid, d)
+        if mode:  # the phone's pick wins over another window's. (The roster's own "yolo" misses the typed command.)
+            gk_set_mode(client, sid, mode)
+        return
+    if not os.path.isdir(cwd):
+        raise HelperError("The folder %s does not exist any more." % cwd)
+    mode = gk_mode(sid, d) or "default"
+    client.call("session/resume", dict(params, _meta={"yoloMode": mode == "bypassPermissions"}))
+    gk_set_mode(client, sid, mode)
+
+
+def gk_remember(path, sid, value):
+    """Sets one entry of a small sid -> value file, keeping the newest entries. Locked: commands run in parallel."""
+    ensure_dir(TETHER_DIR)
+    with open(path + ".lock", "a") as lk:
+        try:
+            import fcntl
+            fcntl.flock(lk, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            pass
+        data = read_json(path, {})
+        data = data if isinstance(data, dict) else {}
+        data.pop(sid, None)
+        data[sid] = value
+        while len(data) > GK_KEPT:
+            data.pop(next(iter(data)))
+        write_json_atomic(path, data)
+
+
+# ── what is on disk ──
+
+_gk_json_cache = {}
+_gk_turn_cache = {}
+
+
+def gk_summary(d, name="summary.json"):
+    path = os.path.join(d, name)
+    key = (mtime_ms(path), file_size(path))
+    hit = _gk_json_cache.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    v = read_json(path, {})
+    v = v if isinstance(v, dict) else {}
+    _gk_json_cache[path] = (key, v)
+    return v
+
+
+def gk_cwd(d):
+    info = gk_summary(d).get("info")
+    return (info.get("cwd") if isinstance(info, dict) else None) or ""
+
+
+def gk_turn(d):
+    """What the disk says of the session's last turn: {running, waiting, yolo, outcome, started, mark}. waiting: it sits at
+    a permission check, a question or a plan (Grok's own auto-review passes through there too, for seconds), or one of
+    its subagents does: Grok asks for those in this session's name, even after its turn ended. mark changes with
+    whatever it may wait for."""
+    out = dict(gk_own_turn(d))
+    waits = [d] if out["waiting"] else []
+    for p in glob.glob(os.path.join(glob.escape(d), "subagents", "*", "meta.json")):
+        if gk_summary(os.path.dirname(p), "meta.json").get("status") == "running":
+            for c in glob.glob(os.path.join(glob.escape(os.path.join(gk_home(), "sessions")), "*",
+                                            glob.escape(os.path.basename(os.path.dirname(p))))):
+                if gk_own_turn(c)["waiting"]:
+                    waits.append(c)
+    out["waiting"] = bool(waits)
+    files = [os.path.join(w, "events.jsonl") for w in sorted(waits)]
+    out["mark"] = [(f, mtime_ms(f), file_size(f)) for f in files] or out["started"]
+    return out
+
+
+def gk_own_turn(d):
+    """gk_turn without the subagents."""
+    path = os.path.join(d, "events.jsonl")
+    size = file_size(path)
+    key = (mtime_ms(path), size)
+    hit = _gk_turn_cache.get(path)
+    if hit and hit[0] == key:
+        return hit[1]
+    out = {"running": False, "waiting": False, "yolo": None, "outcome": None, "started": 0}
+    span = 64 * 1024
+    while size > 0:
+        out = {"running": False, "waiting": False, "yolo": None, "outcome": None, "started": 0}
+        found = ended = False
+        asking = 0
+        for raw in iter_lines_bytes(read_tail(path, span)):
+            o = parse_line(raw)
+            if not isinstance(o, dict):
+                continue
+            t = o.get("type")
+            if t == "turn_started":
+                found = True
+                asking = 0
+                out.update(running=True, waiting=False, outcome=None, yolo=o.get("yolo_mode"),
+                           started=iso_to_ms(o.get("ts")) or 0)
+            elif t == "turn_ended":
+                ended = True  # its start says the mode it ran in, and when: look further back for it
+                out.update(running=False, waiting=False, outcome=o.get("outcome"))
+            elif t == "yolo_toggled":
+                out["yolo"] = o.get("enabled")
+            elif t == "phase_changed":
+                out["waiting"] = o.get("phase") == "permission_prompt"
+            elif t == "tool_started" and o.get("tool_name") in GK_QUESTION_TOOLS:
+                asking += 1
+            elif t == "tool_completed" and o.get("tool_name") in GK_QUESTION_TOOLS:
+                asking -= 1
+        out["waiting"] = out["running"] and (out["waiting"] or asking > 0)
+        if found or span >= size:
+            break
+        span *= 8  # a long turn: its start is further back
+        if span > 64 * 1024 * 1024:
+            out["running"] = not ended
+            break
+    _gk_turn_cache[path] = (key, out)
+    return out
+
+
+def gk_terminals():
+    """sid -> pid of the plain `grok` in a terminal that has the session open."""
+    out = {}
+    for e in read_json(os.path.join(gk_home(), "active_sessions.json"), []) or []:
+        if not isinstance(e, dict) or not isinstance(e.get("pid"), int) or not e.get("session_id"):
+            continue
+        if not pid_alive(e["pid"], e.get("pid_start")):
+            continue
+        argv = (read_text("/proc/%d/cmdline" % e["pid"]) or "").split("\0")
+        if "--leader" in argv:
+            continue  # that window is a client of the leader, like us: both can type
+        out[e["session_id"]] = e["pid"]
+    return out
+
+
+def gk_require_free(sid):
+    if sid in gk_terminals():
+        raise coded_error("This session is open in Grok in a terminal on this machine. Quit it there (/quit) to "
+                          "continue it here.", "EHELD")
+
+
+# ── what it waits for ──
+
+GK_TOOL_NAMES = {"run_terminal_command": "Bash", "monitor": "Bash", "read_file": "Read", "write": "Write",
+                 "search_replace": "Edit", "grep": "Grep", "list_dir": "LS", "web_fetch": "WebFetch",
+                 "web_search": "WebSearch", "Web search:": "WebSearch", "todo_write": "TodoWrite",
+                 "ask_user_question": "AskUserQuestion", "exit_plan_mode": "ExitPlanMode",
+                 "enter_plan_mode": "EnterPlanMode", "spawn_subagent": "Task", "task": "Task"}
+GK_INPUT_KEYS = {"target_file": "file_path", "target_directory": "path"}
+
+
+def gk_tool(name, inp, cwd, plan=None):
+    """(tool name, input) in Claude Code's shape."""
+    inp = inp if isinstance(inp, dict) else {}
+    if name == "use_tool" and isinstance(inp.get("tool_name"), str):  # an MCP tool, called through Grok's wrapper
+        args = inp.get("tool_input")
+        return "mcp__" + inp["tool_name"], args if isinstance(args, dict) else {"input": args}
+    tool = GK_TOOL_NAMES.get(name, name or "tool")
+    out = dict((GK_INPUT_KEYS.get(k, k), v) for k, v in inp.items() if k != "variant" and v is not None)
+    fp = out.get("file_path")
+    if isinstance(fp, str) and fp and not fp.startswith("/") and cwd:
+        out["file_path"] = os.path.normpath(os.path.join(cwd, fp))
+    if tool == "Edit" and out.get("old_string") == "":
+        tool = "Write"  # an empty old_string creates the file
+        out = {"file_path": out.get("file_path"), "content": out.get("new_string") or ""}
+    elif tool == "ExitPlanMode":
+        out = {"plan": plan or ""}
+    elif tool == "AskUserQuestion":
+        out = {"questions": gk_questions(inp)}
+    return tool, out
+
+
+def gk_questions(inp):
+    qs = []
+    for q in inp.get("questions") or []:
+        if not isinstance(q, dict):
+            continue
+        opts = [{"label": str(o.get("label") or ""), "description": o.get("description") or ""}
+                for o in q.get("options") or [] if isinstance(o, dict)]
+        qs.append({"question": q.get("question") or "", "header": one_line(q.get("header") or "", 40), "options": opts,
+                   "multiSelect": bool(q.get("multiSelect") or q.get("multi_select"))})
+    return qs
+
+
+def gk_pending(req, cwd):
+    """One of Grok's open requests as a SessionPending; None for anything the phone doesn't answer."""
+    m = req.get("method")
+    p = req.get("params") if isinstance(req.get("params"), dict) else {}
+    if m == "session/request_permission":
+        call = p.get("toolCall") if isinstance(p.get("toolCall"), dict) else {}
+        info = (call.get("_meta") or {}).get("x.ai/tool") if isinstance(call.get("_meta"), dict) else None
+        name = (info or {}).get("name") or call.get("title") or ""
+        tool, inp = gk_tool(name, call.get("rawInput"), cwd)
+        out = {"kind": "permission", "toolUseId": call.get("toolCallId") or "", "toolName": tool,
+               "summary": one_line(permission_summary(tool, inp, cwd), 400),
+               "inputJson": json.dumps(inp, ensure_ascii=False)}
+        always = gk_option(p, "allow_always")
+        if always and isinstance(always.get("name"), str):
+            # Can be wider than this call ("Yes, and don't ask again for bash commands"): the button has to say so.
+            out["alwaysLabel"] = one_line(re.sub(r"^Yes, and don't ask again for", "Always allow", always["name"]), 120)
+        return out
+    if m == "_x.ai/ask_user_question":
+        qs = gk_questions(p)
+        return {"kind": "question", "toolUseId": p.get("toolCallId") or "", "toolName": "AskUserQuestion",
+                "summary": one_line(qs[0]["question"] if qs else "Grok asks", 240),
+                "inputJson": json.dumps({"questions": qs}, ensure_ascii=False)}
+    if m == "_x.ai/exit_plan_mode":
+        plan = p.get("planContent") if isinstance(p.get("planContent"), str) else ""
+        return {"kind": "permission", "toolUseId": p.get("toolCallId") or "", "toolName": "ExitPlanMode",
+                "summary": one_line(plan, 400) or "The plan is empty",
+                "inputJson": json.dumps({"plan": plan}, ensure_ascii=False)}
+    return None
+
+
+def gk_option(params, kind):
+    return next((o for o in params.get("options") or [] if isinstance(o, dict) and o.get("kind") == kind), None)
+
+
+def gk_wait_request(client, sid, cwd, seconds=1.0, want=None):
+    """The (request, pending) the just attached session waits on (Grok repeats open ones to whoever joins); want: only
+    the one for that tool call. (None, None) when none comes."""
+    end = time.time() + seconds
+    while True:
+        o = client.message(end - time.time())
+        if o is None:
+            return None, None
+        if "id" in o and o.get("method") and (o.get("params") or {}).get("sessionId") == sid:
+            p = gk_pending(o, cwd)
+            if p and (not want or p["toolUseId"] == want):
+                return o, p
+
+
+# ── the list ──
+
+def gk_make_session(sid, d, state, pending=None, terminal=None):
+    s = gk_summary(d)
+    started = iso_to_ms(s.get("created_at")) or 0
+    updated = iso_to_ms(s.get("last_active_at")) or iso_to_ms(s.get("updated_at")) or started
+    if state in ("working", "needs_you"):
+        updated = max(updated, mtime_ms(os.path.join(d, "events.jsonl")))
+    waiting = (pending or {}).get("summary") or "input needed" if state == "needs_you" else None
+    return {
+        "sessionId": sid,
+        "short": sid[:8],
+        "backend": GK_BACKEND,
+        "cwd": gk_cwd(d),
+        "name": one_line(s.get("generated_title") or s.get("session_summary") or "", 160) or "",
+        "intent": None,
+        "state": state,
+        "waitingFor": waiting,
+        "handoff": False,
+        "pending": pending,
+        # Grok reopens a session in a moment: there is no "asleep" to show.
+        "process": "live",
+        "heldBy": "terminal" if terminal else "daemon",
+        "terminalPid": terminal,
+        "startedAt": started,
+        "updatedAt": updated,
+        "lastText": one_line(s.get("last_turn_summary") or "", LAST_TEXT_CAP) or None,
+        "tokens": None,
+        "model": s.get("current_model_id"),
+        "permissionMode": gk_mode(sid, d),
+        "inFlight": {"tasks": 0, "queued": 0, "kinds": []},
+        "children": [],
+        "gitBranch": s.get("head_branch"),
+    }
+
+
+def gk_outlived(d, turn):
+    """Whether the leader started after the turn's last sign of life: it ran in one that is gone."""
+    files = [m[0] for m in turn["mark"]] if turn["waiting"] else []
+    return max(map(mtime_ms, files + [os.path.join(d, "events.jsonl")])) < mtime_ms(gk_socket())
+
+
+class GkLister(object):
+    """Grok's sessions as Session objects, newest first, read from disk. The leader is asked (one short connection)
+    only about sessions whose last turn looks open: whether it still has them, and what they wait for."""
+
+    RECHECK = 20.0  # seconds what the leader said stands while the disk says nothing new (it may have died, or closed it)
+
+    def __init__(self, timeout=GK_POLL_TIMEOUT):
+        self.timeout = timeout
+        self.asked = {}  # sid -> (the turn's mark, at, state, pending)
+
+    def files(self):
+        out = []
+        for p in glob.glob(os.path.join(glob.escape(os.path.join(gk_home(), "sessions")), "*", "*", "summary.json")):
+            d = os.path.dirname(p)
+            if UUID_RE.match(os.path.basename(d)):
+                out.append((max(mtime_ms(p), mtime_ms(os.path.join(d, "events.jsonl"))), os.path.basename(d), d))
+        out.sort(reverse=True)
+        return out
+
+    def open_turns(self, todo, ask=True):
+        """{sid: (state, pending)} for sessions with an open turn on disk and no terminal holding them. One that can't
+        be asked about keeps the last answer; it is missing when there is none. ask=False: only what is known."""
+        if not todo:
+            return {}
+        if not gk_leader_up():
+            self.asked.clear()
+            return dict((sid, ("idle", None)) for sid, _d, _t in todo)
+        now = time.time()
+        out, due = {}, []
+        for sid, d, turn in todo:
+            if gk_outlived(d, turn):
+                out[sid] = ("idle", None)
+                continue
+            hit = self.asked.get(sid)
+            if hit and hit[0] == turn["mark"]:
+                out[sid] = hit[2:]
+            if sid not in out or now - hit[1] >= self.RECHECK:
+                due.append((sid, d, turn))
+        if due and ask:
+            try:
+                self.ask(due, out)
+            except HelperError:
+                pass  # a leader in trouble: what it said last still stands
+        return out
+
+    def ask(self, due, out):
+        with GkClient(timeout=self.timeout) as c:
+            roster = gk_roster(c)
+            for sid, d, turn in due:
+                entry = roster.get(sid) or {}
+                state, pending = "working" if turn["running"] else "idle", None
+                if not entry.get("resident") or (entry.get("activity") == "idle" and not turn["waiting"]):
+                    state = "idle"  # the process running that turn is gone
+                elif turn["waiting"]:
+                    cwd = gk_cwd(d)
+                    try:
+                        c.call("session/resume", {"sessionId": sid, "cwd": cwd, "mcpServers": []})
+                        _req, pending = gk_wait_request(c, sid, cwd, 0.6)
+                    except HelperError as e:  # this one only: the others still get asked about
+                        if entry.get("activity") == "needs_input" and sid not in out:
+                            out[sid] = ("needs_you", None)
+                        if c.closed or getattr(e, "code", None) == "ETIMEOUT":
+                            break
+                        continue
+                    if pending:
+                        state = "needs_you"
+                    elif entry.get("activity") == "idle":
+                        state = "idle"
+                out[sid] = (state, pending)
+                if pending or not turn["waiting"] or state == "idle":
+                    self.asked[sid] = (turn["mark"], time.time(), state, pending)  # else Grok reviews it: ask again soon
+                else:
+                    self.asked.pop(sid, None)
+
+    def sessions(self, want_cwd=None, limit=SESSIONS_LIMIT, before=None, ask=True, unsure=True):
+        """unsure=False leaves out a session that may be waiting for the user when the leader couldn't be asked."""
+        want = os.path.abspath(os.path.expanduser(want_cwd)) if want_cwd else None
+        removed = read_json(GK_REMOVED_PATH, {})
+        removed = removed if isinstance(removed, dict) else {}
+        terminals = gk_terminals()
+        rows = []
+        for _at, sid, d in self.files():
+            if len(rows) >= limit:
+                break
+            s = gk_summary(d)
+            cwd = gk_cwd(d)
+            if not cwd or s.get("session_kind") == "subagent" or s.get("parent_session_id") or (want and cwd != want and not cwd.startswith(want.rstrip("/") + "/")):
+                continue
+            if sid in removed and gk_turn(d)["started"] <= removed[sid]:
+                continue  # until it goes on; Grok still adds to its files while it closes one
+            if sid not in terminals and not file_size(os.path.join(d, "events.jsonl")) > 0:
+                continue  # opened and left without a message
+            if before and (iso_to_ms(s.get("last_active_at")) or 0) >= before:
+                continue
+            rows.append((sid, d, gk_turn(d)))
+        try:
+            asked = self.open_turns([r for r in rows if (r[2]["running"] or r[2]["waiting"]) and r[0] not in terminals], ask)
+        except Exception:  # noqa -- a leader in trouble: what the disk says still stands
+            asked = {}
+        out = []
+        for sid, d, turn in rows:
+            state, pending = "idle", None
+            if turn["running"] or (turn["waiting"] and sid not in terminals):
+                if sid in terminals:
+                    state = "needs_you" if turn["waiting"] else "working"
+                elif sid in asked:
+                    state, pending = asked[sid]
+                elif turn["waiting"] and not unsure:
+                    continue
+                else:
+                    state = "working"
+            elif turn["outcome"] in ("failed", "error"):
+                state = "failed"
+            out.append(gk_make_session(sid, d, state, pending, terminals.get(sid)))
+        out.sort(key=lambda x: x["updatedAt"], reverse=True)
+        return out
+
+
+def gk_sessions(want_cwd=None, limit=SESSIONS_LIMIT, before=None):
+    """[] on any trouble: Grok never breaks the list of the other agents' sessions. The app merges this list into what it
+    has, so a session in doubt is left out: calling it working would take back an open prompt."""
+    try:
+        return GkLister(timeout=1.5).sessions(want_cwd, limit, before, unsure=False)
+    except Exception:  # noqa
+        return []
+
+
+class GkWatch(object):
+    """Keeps Grok's list fresh on its own thread, so nothing it does can hold up `watch`."""
+
+    def __init__(self, want_cwd, limit):
+        import threading
+        self.args = (want_cwd, limit)
+        self.list = []
+        self.ready = threading.Event()
+        th = threading.Thread(target=self.run)
+        th.daemon = True
+        th.start()
+
+    def run(self):
+        try:
+            # `watch` lets SIGPIPE end it when the phone leaves; a Grok that died mid-write must not.
+            signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGPIPE])
+        except (AttributeError, ValueError, OSError):
+            pass
+        lister = GkLister()
+        try:
+            self.list = lister.sessions(*self.args, ask=False)  # stands in until Grok has answered
+        except Exception:  # noqa
+            pass
+        while True:
+            try:
+                self.list = lister.sessions(*self.args)
+            except Exception:  # noqa -- keep the last list
+                pass
+            self.ready.set()
+            time.sleep(1.5)
+
+    def first(self, seconds):
+        self.ready.wait(seconds)
+        return self.list
+
+
+def gk_session_now(sid, d=None, pending=None, lister=None):
+    """The session as it stands; pending: what the caller knows it waits for."""
+    d = d or gk_require(sid)
+    term = gk_terminals().get(sid)
+    turn = gk_turn(d)
+    if pending:
+        return gk_make_session(sid, d, "needs_you", pending, term)
+    if not turn["running"] and (term or not turn["waiting"]):
+        return gk_make_session(sid, d, "failed" if turn["outcome"] in ("failed", "error") else "idle", None, term)
+    if term:
+        return gk_make_session(sid, d, "needs_you" if turn["waiting"] else "working", None, term)
+    try:
+        state, pending = (lister or GkLister()).open_turns([(sid, d, turn)]).get(sid) or ("working", None)
+    except Exception:  # noqa
+        state, pending = "working", None
+    return gk_make_session(sid, d, state, pending, term)
+
+
+# ── transcript lines ──
+
+def gk_output_text(u):
+    """What a finished tool call returned, as text."""
+    parts = []
+    for c in u.get("content") or []:
+        inner = c.get("content") if isinstance(c, dict) and c.get("type") == "content" else None
+        if isinstance(inner, dict) and isinstance(inner.get("text"), str):
+            parts.append(inner["text"])
+    if parts:
+        return "\n".join(parts)
+    raw = u.get("rawOutput")
+    if not isinstance(raw, dict):
+        return ""
+    for v in [raw] + [x for x in raw.values() if isinstance(x, dict)]:
+        for k in ("tool_output_for_prompt_concise", "output_for_prompt", "content", "message", "output"):
+            if isinstance(v.get(k), str):
+                return v[k]
+    return ""
+
+
+class GkLines(object):
+    """Turns updates.jsonl, entry by entry, into Claude Code transcript lines. Each line's uuid is the byte offset of
+    its entry, so a line has the same one whenever it is read."""
+
+    def __init__(self, sid, d):
+        self.sid, self.dir = sid, d
+        self.cwd = gk_cwd(d)
+        self.model = None
+        self.plan = None
+        self.prompt = -1
+        self.sent = []  # (uuid, index of the prompt it belongs to)
+
+    def line(self, off, o, part="", **kw):
+        uuid = "gk-%s-%d%s" % (self.sid[:8], off, part)
+        self.sent.append((uuid, self.prompt))
+        return dict(kw, uuid=uuid, sessionId=self.sid, cwd=self.cwd, isSidechain=False,
+                    timestamp=oc_iso((o.get("timestamp_us") or 0) // 1000 or (o.get("timestamp") or 0) * 1000))
+
+    def assistant(self, off, o, block, part=""):
+        return self.line(off, o, part, type="assistant", message={
+            "id": "gk-%d%s" % (off, part), "role": "assistant", "model": self.model, "content": [block]})
+
+    def user(self, off, o, content, part=""):
+        return self.line(off, o, part, type="user", message={"role": "user", "content": content})
+
+    def track_plan(self, inp):
+        """Follows the plan file through its edits: the plan of an exit_plan_mode call is only there."""
+        if inp.get("file_path") != os.path.join(self.dir, "plan.md"):
+            return
+        if isinstance(inp.get("content"), str):
+            self.plan = inp["content"]
+        elif inp.get("old_string") == "":
+            self.plan = inp.get("new_string") or ""
+        elif self.plan is not None and isinstance(inp.get("old_string"), str):
+            self.plan = self.plan.replace(inp["old_string"], inp.get("new_string") or "", 1)
+
+    def convert(self, off, o):
+        """[transcript line] for the entry at byte offset off."""
+        params = o.get("params") if isinstance(o.get("params"), dict) else {}
+        u = params.get("update") if isinstance(params.get("update"), dict) else {}
+        kind = u.get("sessionUpdate")
+        content = u.get("content") if isinstance(u.get("content"), dict) else {}
+        text = content.get("text") if isinstance(content.get("text"), str) else ""
+        meta = u.get("_meta") if isinstance(u.get("_meta"), dict) else {}
+        if kind == "user_message_chunk":
+            self.model = meta.get("modelId") or self.model
+            if isinstance(meta.get("promptIndex"), int):
+                self.prompt = meta["promptIndex"]
+            if meta.get("hideFromScrollback") or meta.get("syntheticPrompt") or not text.strip():
+                return []
+            return [self.user(off, o, text)]
+        if kind == "agent_message_chunk":
+            return [self.assistant(off, o, {"type": "text", "text": text})] if text.strip() else []
+        if kind == "agent_thought_chunk":
+            return [self.assistant(off, o, {"type": "thinking", "thinking": text})] if text.strip() else []
+        if kind == "model_changed":
+            self.model = u.get("model_id") or self.model
+            return []
+        if kind == "tool_call":
+            name, inp = u.get("title") or "", u.get("rawInput") if isinstance(u.get("rawInput"), dict) else {}
+            if name in ("todo_write", "Web search:"):
+                return []  # shown from the whole plan, and from the finished search, below
+            self.track_plan(inp)
+            plan = self.plan if self.plan is not None else read_text(os.path.join(self.dir, "plan.md"), "")
+            tool, inp = gk_tool(name, inp, self.cwd, plan)
+            return [self.assistant(off, o, {"type": "tool_use", "id": u.get("toolCallId") or "", "name": tool, "input": inp})]
+        if kind == "tool_call_update" and u.get("status") in ("completed", "failed"):
+            return self.result(off, o, u)
+        if kind == "plan":
+            todos = [{"content": e.get("content") or "", "activeForm": e.get("content") or "",
+                      "status": e.get("status") or "pending"} for e in u.get("entries") or [] if isinstance(e, dict)]
+            return [self.assistant(off, o, {"type": "tool_use", "id": "gk-todo-%d" % off, "name": "TodoWrite",
+                                            "input": {"todos": todos}})]
+        if kind == "turn_completed":
+            why = u.get("stop_reason")
+            if why == "cancelled":
+                return [self.user(off, o, "[Request interrupted by user]")]
+            if why not in ("end_turn", None):
+                note = u.get("agent_result")
+                note = note if isinstance(note, str) and note else "Grok stopped: %s" % str(why).replace("_", " ")
+                return [self.assistant(off, o, {"type": "text", "text": note})]
+        if kind == "auto_compact_completed":
+            return [self.line(off, o, type="system", subtype="compact_boundary")]
+        return []
+
+    def result(self, off, o, u):
+        tid = u.get("toolCallId") or ""
+        raw = u.get("rawOutput") if isinstance(u.get("rawOutput"), dict) else {}
+        if raw.get("type") == "Todo":
+            return []
+        out = []
+        action = raw.get("action") if isinstance(raw.get("action"), dict) else None
+        if action is not None and action.get("type") == "search":  # Grok's own web search: the query comes with the end
+            out.append(self.assistant(off, o, {"type": "tool_use", "id": tid, "name": "WebSearch",
+                                               "input": {"query": action.get("query") or ""}}, "q"))
+            text = "\n".join(s["url"] for s in action.get("sources") or [] if isinstance(s, dict) and s.get("url"))
+        else:
+            text = gk_output_text(u)
+        failed = u.get("status") == "failed" or raw.get("exit_code") not in (None, 0) and raw.get("type") == "Bash"
+        if failed and text.startswith("User rejected the execution"):
+            text = "The user doesn't want to proceed with this tool use."  # as Claude Code words it: shown as denied
+        out.append(self.user(off, o, [{"type": "tool_result", "tool_use_id": tid, "content": text,
+                                       "is_error": bool(failed)}]))
+        return out
+
+    def rewound(self, o):
+        """The uuids a /rewind in Grok dropped when this entry marks one, else None."""
+        u = (o.get("params") or {}).get("update") if isinstance(o.get("params"), dict) else None
+        if not isinstance(u, dict) or u.get("sessionUpdate") != "rewind_marker" or \
+                not isinstance(u.get("target_prompt_index"), int):
+            return None
+        target = u["target_prompt_index"]
+        gone = [uuid for uuid, n in self.sent if n >= target]
+        self.sent = [x for x in self.sent if x[1] < target]
+        self.prompt = min(self.prompt, target - 1)
+        return gone
+
+
+class GkReader(object):
+    """Reads what was added to a session's updates.jsonl, as [(transcript line, offset to resume after it)]."""
+
+    def __init__(self, sid, d, offset=0):
+        self.path = os.path.join(d, "updates.jsonl")
+        self.lines = GkLines(sid, d)
+        self.pos = 0
+        # A resumed read still goes over the part the app has: the model, the plan and what a rewind drops are there.
+        self.skip = offset if 0 < offset <= file_size(self.path) else 0
+
+    def read(self):
+        out = []
+        if file_size(self.path) <= self.pos:
+            return out
+        with open(self.path, "rb") as f:
+            f.seek(self.pos)
+            for raw in f:
+                if not raw.endswith(b"\n"):
+                    break  # still being written
+                off, self.pos = self.pos, self.pos + len(raw)
+                known = self.pos <= self.skip
+                if b"tool_call_update" in raw and b'"completed"' not in raw and b'"failed"' not in raw:
+                    continue
+                o = parse_line(raw)
+                if not isinstance(o, dict):
+                    continue
+                gone = self.lines.rewound(o)
+                if gone and not known:
+                    dead = set(gone)
+                    kept = [x for x in out if x[0].get("uuid") not in dead]
+                    if len(out) - len(kept) < len(gone):  # some were sent before: the app has to drop them
+                        kept.append(({"type": "tether-rewind", "uuids": gone}, self.pos))
+                    out = kept
+                for line in self.lines.convert(off, o):
+                    if not known:
+                        out.append((cap_strings(line), self.pos))
+        return out
+
+
+def gk_trimmed(lines):
+    """The newest lines that fit a phone's transfer, with a note when older ones were left out."""
+    total, start = 0, len(lines)
+    while start > 0:
+        n = len(json.dumps(lines[start - 1][0], ensure_ascii=False))
+        if total + n > TRANSCRIPT_MAX_BYTES:
+            break
+        total += n
+        start -= 1
+    if start == 0:
+        return lines
+    return [({"type": "tether-truncated", "droppedLines": start}, lines[start][1] if start < len(lines) else 0)] + lines[start:]
+
+
+class GkFollower(object):
+    """`follow` for a Grok session. Lines always come from its file, whoever runs it. While the leader has it, a
+    connection adds what is not on disk: the reply as it is written, and open requests."""
+
+    IDLE_DETACH = 30.0
+
+    def __init__(self, sid, d, from_offset=0):
+        self.sid, self.dir = sid, d
+        self.gone = ReaderGone()
+        self.reader = GkReader(sid, d, from_offset)
+        self.client = None
+        self.lister = GkLister()  # what the leader says while not attached
+        self.open = collections.OrderedDict()  # toolCallId -> pending
+        self.draft = ""
+        self.draft_at = 0.0
+        self.draft_dirty = self.has_draft = False
+        self.status = self.title = self.session_json = None
+        self.next_try = 0.0
+        self.tried = None  # the turn next_try is about
+        self.rejoin = 0.0  # when to join anew
+        self.busy_at = time.time()
+
+    def write(self, obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+    def set_status(self, verb):
+        if verb != self.status:
+            self.status = verb
+            self.write({"e": "status", "verb": verb} if verb else {"e": "status"})
+
+    def clear_draft(self):
+        self.draft, self.draft_dirty = "", False
+        if self.has_draft:
+            self.has_draft = False
+            self.write({"e": "draftClear"})
+
+    def sync(self, trim=False):
+        lines = self.reader.read()
+        for line, off in gk_trimmed(lines) if trim else lines:
+            self.write({"e": "line", "line": line, "offset": off})
+            content = (line.get("message") or {}).get("content")
+            block = content[0] if isinstance(content, list) and content else {}
+            # The text has landed. A reply Grok is already past it with keeps its draft.
+            if line.get("type") == "assistant" and block.get("type") == "text" and \
+                    (block["text"].strip().endswith(self.draft.strip()) or not self.draft.strip()):
+                self.clear_draft()
+
+    def emit_state(self, force=False):
+        title = gk_summary(self.dir).get("generated_title")
+        if isinstance(title, str) and title and title != self.title:
+            self.title = title
+            self.write({"e": "line", "line": {"type": "ai-title", "aiTitle": title, "sessionId": self.sid}})
+        pending = next(iter(self.open.values()), None)
+        turn = gk_turn(self.dir)
+        if self.client is not None and (turn["running"] or turn["waiting"]) and not pending:
+            # Attached: no request means it isn't waiting.
+            s = gk_make_session(self.sid, self.dir, "working" if turn["running"] else "idle")
+        else:
+            s = gk_session_now(self.sid, self.dir, pending, self.lister)
+        s = json.dumps(s, ensure_ascii=False, separators=(",", ":"))
+        if force or s != self.session_json:
+            self.session_json = s
+            sys.stdout.write('{"e":"state","session":%s}\n' % s)
+
+    def attach(self):
+        """Joins the session in the leader while a turn runs there; never wakes one just to look at it."""
+        now = time.time()
+        turn = gk_turn(self.dir)
+        running = turn["running"] or turn["waiting"]
+        if turn["started"] != self.tried:
+            self.tried, self.next_try = turn["started"], 0.0
+        if running:
+            self.busy_at = now
+        if self.client is not None:
+            rejoin = self.rejoin and (not turn["running"] or now > self.rejoin)
+            if rejoin or self.client.closed or (not running and not self.open and now - self.busy_at > self.IDLE_DETACH):
+                self.detach()
+            if not rejoin:
+                return
+            self.rejoin = self.next_try = 0.0
+        if not running or now < self.next_try:
+            return
+        self.next_try = now + 2.0
+        if self.sid in gk_terminals() or not gk_leader_up() or gk_outlived(self.dir, turn):
+            return
+        c = None
+        try:
+            c = GkClient(timeout=GK_POLL_TIMEOUT)
+            if not (gk_roster(c).get(self.sid) or {}).get("resident"):
+                self.next_try = now + 10.0
+                return
+            c.call("session/resume", {"sessionId": self.sid, "cwd": gk_cwd(self.dir), "mcpServers": []})
+            if gk_turn(self.dir)["waiting"]:
+                _req, pending = gk_wait_request(c, self.sid, gk_cwd(self.dir), 0.6)
+                if pending:
+                    self.open[pending["toolUseId"]] = pending
+            self.client, c = c, None
+            if gk_turn(self.dir)["running"]:  # it may have ended while we joined
+                self.set_status(u"Working…")
+        except HelperError:
+            pass
+        finally:
+            if c is not None:
+                c.close()
+
+    def detach(self):
+        c, self.client = self.client, None
+        self.open.clear()
+        self.clear_draft()
+        self.set_status(None)
+        if c is not None:
+            c.close()
+
+    def on_message(self, o):
+        params = o.get("params") if isinstance(o.get("params"), dict) else {}
+        if params.get("sessionId") != self.sid:
+            return
+        if "id" in o:
+            p = gk_pending(o, gk_cwd(self.dir))
+            if p:
+                self.open[p["toolUseId"]] = p
+            return
+        u = params.get("update") if isinstance(params.get("update"), dict) else {}
+        kind = u.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            c = u.get("content") if isinstance(u.get("content"), dict) else {}
+            self.draft += c.get("text") or ""
+            self.draft_dirty = True
+            self.set_status(u"Writing…")
+        elif kind == "agent_thought_chunk":
+            self.draft, self.draft_dirty = "", False
+            self.set_status(u"Thinking…")
+        elif kind == "tool_call":
+            self.draft, self.draft_dirty = "", False
+            self.set_status(u"Running a tool…")
+        elif kind == "interaction_resolved":
+            self.open.pop(u.get("tool_call_id"), None)
+        elif kind == "retry_state" and u.get("type") == "retrying":
+            self.set_status(u"Retrying — %s (attempt %s)" % (one_line(u.get("reason") or "", 120), u.get("attempt") or "?"))
+        elif kind == "turn_completed":
+            # What is still open may be a background subagent's: Grok repeats to whoever joins what really is.
+            self.rejoin = time.time() + 1.0 if self.open else 0.0  # sooner once the disk has the turn's end too
+            self.sync()  # the turn's last lines first, then the draft goes
+            self.clear_draft()
+            self.set_status(None)
+        elif o.get("method") == "_x.ai/queue/changed" and params.get("runningPromptId"):
+            self.set_status(u"Working…")
+
+    def run(self):
+        self.sync(trim=True)
+        sys.stdout.flush()
+        try:
+            self.attach()
+        except Exception:  # noqa -- the conversation shows without the leader
+            pass
+        self.emit_state(force=True)
+        self.write({"e": "caughtUp", "offset": self.reader.pos})
+        sys.stdout.flush()
+        state_at = 0.0
+        try:
+            while not self.gone.wait(0):
+                self.attach()
+                if self.client is not None:
+                    o = self.client.message(0.2)
+                    while o:
+                        self.on_message(o)
+                        o = self.client.message(0)
+                elif self.gone.wait(0.4):
+                    return
+                now = time.time()
+                if self.draft_dirty and now - self.draft_at >= 0.15 and self.draft.strip():
+                    self.write({"e": "draft", "text": self.draft})
+                    self.has_draft, self.draft_dirty, self.draft_at = True, False, now
+                self.sync()
+                if now - state_at >= 0.5:
+                    state_at = now
+                    self.emit_state()
+                sys.stdout.flush()
+        finally:
+            self.detach()
+
+
+# ── commands ──
+
+def gk_prompt(client, sid, text, images=None):
+    """Sends a message and returns once Grok has it (running or queued); the turn goes on without us."""
+    blocks = [{"type": "text", "text": with_images(text, images)}]
+    for p in images or []:
+        mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif",
+                "webp": "image/webp"}.get(p.rsplit(".", 1)[-1].lower())
+        if mime:
+            import base64
+            with open(p, "rb") as f:
+                blocks.append({"type": "image", "mimeType": mime, "data": base64.b64encode(f.read()).decode()})
+    client.inbox = []
+    rid = client.request("session/prompt", {"sessionId": sid, "prompt": blocks})
+    end = time.time() + 20
+    while time.time() < end:
+        o = client.message(end - time.time())
+        if o is None:
+            if client.closed:
+                raise GkUnavailable("Grok closed the connection before it took the message.")
+            continue
+        if o.get("id") == rid and "method" not in o:
+            gk_result(o)  # done already (a command), or refused
+            return
+        params = o.get("params") if isinstance(o.get("params"), dict) else {}
+        if o.get("method") == "_x.ai/queue/changed" and params.get("sessionId") == sid and \
+                (params.get("entries") or params.get("runningPromptId")):
+            return
+    raise coded_error("Grok did not take the message in time.", "ETIMEOUT")
+
+
+def gk_set_model(client, sid, model):
+    client.call("session/set_config_option", {"sessionId": sid, "configId": "model", "value": model})
+
+
+def gk_new(req):
+    cwd = os.path.abspath(os.path.expanduser(req.get("cwd") or HOME))
+    if not os.path.isdir(cwd):
+        raise HelperError("The folder %s does not exist." % cwd)
+    prompt = req.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise HelperError("A new session needs a first message.")
+    with_images(prompt, req.get("images"))  # refuses a bad image before anything starts
+    mode = req.get("permissionMode") or "default"
+    if mode not in ("default", "plan", "auto", "bypassPermissions"):
+        raise HelperError("Grok has no %s mode." % one_line(str(mode), 40))
+    meta = {"yoloMode": mode == "bypassPermissions"}
+    if req.get("showFiles") is True:
+        meta["rules"] = SHOW_FILES_PROMPT
+    with GkClient() as c:
+        sid = c.call("session/new", {"cwd": cwd, "mcpServers": [], "_meta": meta}, timeout=60).get("sessionId")
+        if not isinstance(sid, str) or not UUID_RE.match(sid):
+            raise coded_error("Grok did not create the session.", "EDAEMON")
+        gk_remember(GK_MODES_PATH, sid, mode)
+        gk_set_mode(c, sid, mode)
+        if mode == "plan":
+            c.call("session/set_mode", {"sessionId": sid, "modeId": "plan"})
+        model = req.get("model")
+        if isinstance(model, str) and model.strip() and model != "default":
+            gk_set_model(c, sid, model.strip())
+        gk_prompt(c, sid, prompt, req.get("images"))
+    d = gk_require(sid)
+    s = gk_make_session(sid, d, "working")
+    s["name"] = s["name"] or one_line(req.get("name") or prompt, 80)
+    return s
+
+
+def gk_send(sid, req):
+    text = req.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise HelperError("Nothing to send.")
+    d = gk_require(sid)
+    gk_require_free(sid)
+    with GkClient() as c:
+        gk_attach(c, sid, d)
+        m = re.match(r"^/model\s+(\S+)\s*$", text.strip())
+        if m:
+            gk_set_model(c, sid, m.group(1))
+        else:
+            m = re.match(r"^/(?:always-approve|yolo)(?:\s+(on|off))?\s*$", text.strip())
+            on = m and (m.group(1) == "on" if m.group(1) else gk_mode(sid, d) != "bypassPermissions")
+            if m:
+                # Outside its own terminal Grok takes the bare command as "on", and during a turn it runs it only
+                # afterwards: say which one is meant.
+                text = "/always-approve " + ("on" if on else "off")
+            gk_prompt(c, sid, text, req.get("images"))
+            if m:
+                mode = "bypassPermissions" if on else "default"
+                gk_remember(GK_MODES_PATH, sid, mode)
+                gk_set_mode(c, sid, mode)
+
+
+def gk_reply(sid, want, build):
+    """Answers what the session waits on: build(request params, method) -> the reply, or raises. Only the request the
+    phone was shown (want) is answered, never one that took its place. Returns (session folder, method)."""
+    d = gk_require(sid)
+    gk_require_free(sid)
+    if not isinstance(want, str) or not want:
+        raise coded_error("The answer does not say which prompt it is for.", "EINVAL")
+    turn = gk_turn(d)
+    if not (turn["running"] or turn["waiting"]) or not gk_leader_up():
+        raise coded_error("That prompt is no longer open.", "ESTALE")
+    with GkClient() as c:
+        if not (gk_roster(c).get(sid) or {}).get("resident"):
+            raise coded_error("That prompt is no longer open.", "ESTALE")  # and don't wake it for that
+        gk_attach(c, sid, d)
+        req, pending = gk_wait_request(c, sid, gk_cwd(d), 2.0, want)
+        if req is None:
+            raise coded_error("That prompt is no longer open.", "ESTALE")
+        c.reply(req["id"], build(req.get("params") or {}, req.get("method")))
+        end = time.time() + 5
+        while time.time() < end:  # it counts once Grok says so
+            o = c.message(end - time.time())
+            u = ((o or {}).get("params") or {}).get("update") or {}
+            if u.get("sessionUpdate") == "interaction_resolved" and u.get("tool_call_id") == pending["toolUseId"]:
+                return d, req.get("method")
+        raise coded_error("Grok did not confirm the answer.", "ETIMEOUT")
+
+
+def gk_answer(sid, req):
+    decision = req.get("decision")
+    if decision not in ("allow", "allow_always", "deny"):
+        raise HelperError("decision must be allow, allow_always or deny.")
+    note = req.get("message").strip() if isinstance(req.get("message"), str) else ""
+
+    def build(params, method):
+        if method == "_x.ai/exit_plan_mode":
+            if decision != "deny":
+                return {"outcome": "approved"}
+            return {"outcome": "cancelled", "feedback": note} if note else {"outcome": "cancelled"}
+        if method == "_x.ai/ask_user_question" and decision == "deny":
+            return {"outcome": "cancelled"}  # skipped
+        if method != "session/request_permission":
+            raise coded_error("That prompt is no longer open.", "ESTALE")
+        kinds = {"allow": ["allow_once"], "allow_always": ["allow_always", "allow_once"], "deny": ["reject_once"]}[decision]
+        opt = next((o for o in (gk_option(params, k) for k in kinds) if o), None)
+        return {"outcome": {"outcome": "selected", "optionId": opt["optionId"]} if opt else {"outcome": "cancelled"}}
+
+    d, method = gk_reply(sid, req.get("toolUseId"), build)
+    if method == "_x.ai/exit_plan_mode" and decision != "deny" and gk_mode(sid, d) == "plan":
+        gk_remember(GK_MODES_PATH, sid, "default")  # planning is over; its edits are asked about
+    if decision == "deny" and note and method == "session/request_permission":
+        gk_send(sid, {"text": note})  # a denial ends Grok's turn: what to do instead is the next message
+    return gk_session_now(sid, d)
+
+
+def gk_ask(sid, req):
+    answers = req.get("answers")
+    if not isinstance(answers, list):
+        raise HelperError("answers must be a list.")
+
+    def build(params, method):
+        if method != "_x.ai/ask_user_question":
+            raise coded_error("That question is no longer open.", "ESTALE")
+        out = {}
+        for q, a in zip(gk_questions(params), answers):
+            a = a if isinstance(a, dict) else {}
+            picked = [q["options"][i]["label"] for i in a.get("choices") or []
+                      if isinstance(i, int) and 0 <= i < len(q["options"])]
+            if isinstance(a.get("other"), str) and a["other"].strip():
+                picked.append(a["other"].strip())
+            if picked:
+                out[q["question"]] = picked
+        return {"outcome": "accepted", "answers": out}
+
+    d, _m = gk_reply(sid, req.get("toolUseId"), build)
+    return gk_session_now(sid, d)
+
+
+def gk_halt(sid, d, close=False):
+    """Stops the running turn; close: also its background work, by unloading the session."""
+    if not gk_leader_up():
+        return
+    with GkClient() as c:
+        if not (gk_roster(c).get(sid) or {}).get("resident"):
+            return
+        c.call("session/resume", {"sessionId": sid, "cwd": gk_cwd(d), "mcpServers": []})
+        c.notify("session/cancel", {"sessionId": sid})
+        gk_roster(c)  # an answer to this means the cancel was read
+        end = time.time() + 5
+        while gk_turn(d)["running"] and time.time() < end:
+            time.sleep(0.1)
+        if close:
+            c.call("_x.ai/session/close", {"sessionId": sid})
+
+
+def gk_models():
+    with GkClient(leader=False) as c:
+        st = (c.info.get("_meta") or {}).get("modelState") or {}
+    cur = st.get("currentModelId")
+    out = [{"value": m["modelId"], "displayName": m.get("name") or m["modelId"],
+            "description": ("Default" if m["modelId"] == cur else "") +
+                           (u" · " if m["modelId"] == cur and m.get("description") else "") + (m.get("description") or "")}
+           for m in st.get("availableModels") or [] if isinstance(m, dict) and m.get("modelId")]
+    out.sort(key=lambda o: o["value"] != cur)
+    return out
+
+
+def gk_commands(cwd):
+    with GkClient(leader=False) as c:
+        cmds = c.call("_x.ai/commands/list", {"cwd": cwd or HOME}).get("commands") or []
+    return [{"name": x["name"], "description": x.get("description") or "",
+             "argumentHint": (x.get("input") or {}).get("hint") if isinstance(x.get("input"), dict) else None}
+            for x in cmds if isinstance(x, dict) and x.get("name")]
+
+
+def gk_command(cmd, sid, opts):
+    """Runs one per-session command for a Grok session."""
+    sid = sid.strip().lower()
+    d = gk_require(sid)
+    if cmd == "follow":
+        if opts.get("agent"):
+            gk_unsupported("Following a subagent")
+        try:
+            GkFollower(sid, d, int_opt(opts, "from", 0)).run()
+        except BrokenPipeError:  # the phone left (not SIG_DFL: a Grok that died would end us the same way)
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    elif cmd == "send":
+        gk_send(sid, read_request())
+        emit({"ok": True, "woke": False})
+    elif cmd == "answer":
+        emit(gk_answer(sid, read_request()))
+    elif cmd == "ask":
+        emit(gk_ask(sid, read_request()))
+    elif cmd == "interrupt":
+        gk_require_free(sid)
+        gk_halt(sid, d)
+        emit(gk_session_now(sid, d))
+    elif cmd == "stop":
+        gk_require_free(sid)
+        gk_halt(sid, d, close=True)
+        emit({"ok": True})
+    elif cmd == "rm":
+        # Off the phone's list, not deleted: Grok keeps the conversation, and it shows again if it goes on there.
+        gk_require_free(sid)
+        gk_halt(sid, d, close=True)
+        gk_remember(GK_REMOVED_PATH, sid, now_ms())
+        emit({"ok": True})
+    elif cmd == "transcript":
+        for line, _off in gk_trimmed(GkReader(sid, d).read()):
+            emit(line)
+    elif cmd == "key":
+        gk_unsupported("Typing keys")
+    elif cmd == "btw":
+        gk_unsupported("/btw")
+    elif cmd == "rewind":
+        gk_unsupported("Editing a sent message")
+    else:
+        raise HelperError("Unknown command: %s" % cmd)
+
+
+def gk_unsupported(what):
+    raise coded_error("%s is not available for Grok sessions." % what, "EINVAL")
+
+
 def parse_args(argv):
     opts = {}
     pos = []
@@ -8242,6 +9596,8 @@ def main(argv):
 
     if cmd in OC_SESSION_COMMANDS and arg and is_oc_session(arg):
         oc_command(cmd, arg, opts)
+    elif cmd in GK_SESSION_COMMANDS and arg and is_gk_session(arg):
+        gk_command(cmd, arg, opts)
     elif cmd == "version":
         emit({"version": HELPER_VERSION})
     elif cmd == "probe":

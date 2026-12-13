@@ -214,7 +214,7 @@ fun permissionVerb(toolName: String): String = when (toolName) {
     "WebSearch" -> "wants to search the web for"
     "Task", "Agent" -> "wants to start a subagent"
     "Workflow" -> "wants to run a workflow"
-    "ExitPlanMode" -> "is ready to leave plan mode"
+    "ExitPlanMode" -> "has a plan to approve"
     else -> "wants to use $toolName"
 }
 

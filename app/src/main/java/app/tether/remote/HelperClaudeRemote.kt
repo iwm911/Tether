@@ -178,6 +178,7 @@ class HelperClaudeRemote internal constructor(
                     problem = o.str("problem"),
                     plan = o.str("plan"),
                     opencodeVersion = o.str("opencodeVersion"),
+                    grokVersion = o.str("grokVersion"),
                 )
             }
         } catch (e: RemoteException) {
@@ -199,9 +200,8 @@ class HelperClaudeRemote internal constructor(
             try {
                 connections.markConnected(connectionId, result.hostname, result.claudeVersion)
                 connections.get(connectionId)?.let { c ->
-                    if (c.lastPlan != result.plan || c.lastOpencodeVersion != result.opencodeVersion) {
-                        connections.upsert(c.copy(lastPlan = result.plan, lastOpencodeVersion = result.opencodeVersion))
-                    }
+                    val seen = c.copy(lastPlan = result.plan, lastOpencodeVersion = result.opencodeVersion, lastGrokVersion = result.grokVersion)
+                    if (seen != c) connections.upsert(seen)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -387,8 +387,8 @@ class HelperClaudeRemote internal constructor(
         return sessionOf(out, "session").copy(connectionId = connectionId)
     }
 
-    override suspend fun ask(connectionId: String, sessionId: String, answers: List<app.tether.core.AskAnswer>): Session {
-        val out = sessionHelper(connectionId, listOf("ask", sessionId), SessionProtocol.askBody(answers), timeoutMs = 120_000)
+    override suspend fun ask(connectionId: String, sessionId: String, answers: List<app.tether.core.AskAnswer>, toolUseId: String?): Session {
+        val out = sessionHelper(connectionId, listOf("ask", sessionId), SessionProtocol.askBody(answers, toolUseId), timeoutMs = 120_000)
         return sessionOf(out, "session").copy(connectionId = connectionId)
     }
 

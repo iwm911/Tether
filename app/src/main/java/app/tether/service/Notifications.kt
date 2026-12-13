@@ -19,6 +19,7 @@ import androidx.core.content.ContextCompat
 import app.tether.MainActivity
 import app.tether.R
 import app.tether.TetherApp
+import app.tether.core.Backends
 import app.tether.core.Session
 import app.tether.core.SessionEvent
 import app.tether.core.SEND_MESSAGE
@@ -198,6 +199,7 @@ object Notifications {
     const val EXTRA_TOOL_USE_ID = "toolUseId"
     /** A SendMessage prompt's tool input, so a re-posted notification still shows the message. */
     const val EXTRA_INPUT = "toolInput"
+    const val EXTRA_BACKEND = "backend"
 
     // What a session notification is about, kept on the notification itself so it can be dismissed
     // once it no longer needs the user, even after the process was restarted.
@@ -255,6 +257,7 @@ object Notifications {
                 putExtra(EXTRA_TITLE, event.title)
                 putExtra(EXTRA_TOOL, permission?.toolName ?: "")
                 putExtra(EXTRA_SUMMARY, permission?.summary ?: "")
+                putExtra(EXTRA_BACKEND, event.backend)
                 if (permission?.toolName == SEND_MESSAGE) putExtra(EXTRA_INPUT, permission.inputJson)
             }
             val mutability = if (action == ACTION_REPLY && Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE
@@ -286,8 +289,9 @@ object Notifications {
         // the only way in is the app, behind its own lock.
         val inlineActions = SessionAlerts.answerableInline(event.pending) && (!appLockOn(context) || Build.VERSION.SDK_INT >= 31)
         if (inlineActions) {
-            val reply = button("Tell Claude", action(ACTION_REPLY, 3))
-                .addRemoteInput(RemoteInput.Builder(KEY_REPLY_TEXT).setLabel("What should Claude do instead?").build())
+            val agent = Backends.agentName(event.backend)
+            val reply = button("Tell $agent", action(ACTION_REPLY, 3))
+                .addRemoteInput(RemoteInput.Builder(KEY_REPLY_TEXT).setLabel("What should $agent do instead?").build())
                 .setAllowGeneratedReplies(false)
                 .build()
             val (allow, deny) = SessionAlerts.answerLabels(event.pending)

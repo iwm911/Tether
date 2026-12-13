@@ -145,7 +145,7 @@ private fun ResultState(item: ChatItem.ToolCall, showErrors: Boolean = true) {
         r == null && item.status == ToolStatus.INTERRUPTED ->
             Text("Interrupted before it finished", style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic), color = c.faint)
         r == null && item.status == ToolStatus.DENIED ->
-            Text("Denied — Claude was told not to do this", style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic), color = c.faint)
+            Text("Denied — ${app.tether.ui.chat.LocalAgentName.current} was told not to do this", style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic), color = c.faint)
         r != null && showErrors && item.status == ToolStatus.DENIED ->
             OutputPanel(r.text.ifBlank { "Denied" }, label = "Denied", tone = PanelTone.MUTED, wrap = true, stateKey = item.key)
         r != null && showErrors && r.isError ->

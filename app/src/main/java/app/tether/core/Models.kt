@@ -33,6 +33,8 @@ data class Connection(
     val lastPlan: String? = null,
     /** opencode's version when its background service ran at the last probe; null = no opencode seen. */
     val lastOpencodeVersion: String? = null,
+    /** Grok's version when it was installed at the last probe; null = no Grok seen. */
+    val lastGrokVersion: String? = null,
 )
 
 @Serializable
@@ -114,6 +116,8 @@ data class ProbeResult(
     val plan: String? = null,
     /** opencode's version when its background service runs on the machine, else null. */
     val opencodeVersion: String? = null,
+    /** Grok's version when it is installed on the machine, else null. */
+    val grokVersion: String? = null,
 )
 
 // ───────────────────────────── Claude accounts on a machine ─────────────────────────────

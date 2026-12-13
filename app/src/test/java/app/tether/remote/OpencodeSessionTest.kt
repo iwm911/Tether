@@ -3,7 +3,7 @@ package app.tether.remote
 import app.tether.core.Backends
 import app.tether.core.SessionPending
 import app.tether.core.SessionState
-import app.tether.ui.newagent.opencodeModelChoices
+import app.tether.ui.newagent.otherModelChoices
 import app.tether.core.ModelOption
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,7 +50,7 @@ class OpencodeSessionTest {
     @Test
     fun opencodeModelChipsStartWithItsDefault() {
         val models = listOf(ModelOption("opencode/big", "Big", "Default · opencode"), ModelOption("local/glm", "GLM", "local"))
-        assertEquals(listOf("default", "opencode/big", "local/glm"), opencodeModelChoices(models, "default").map { it.value })
-        assertEquals("other/x", opencodeModelChoices(models, "other/x").last().value)
+        assertEquals(listOf("default", "opencode/big", "local/glm"), otherModelChoices(Backends.OPENCODE, models, "default").map { it.value })
+        assertEquals("other/x", otherModelChoices(Backends.OPENCODE, models, "other/x").last().value)
     }
 }

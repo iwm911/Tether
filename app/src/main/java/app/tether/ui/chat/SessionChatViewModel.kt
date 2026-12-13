@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.tether.core.ModelOption
 import app.tether.core.ASK_USER_QUESTION
+import app.tether.core.Backends
 import app.tether.core.AppSettings
 import app.tether.core.ChatItem
 import app.tether.core.Connection
@@ -15,6 +16,7 @@ import app.tether.core.PermissionMode
 import app.tether.core.RunStatus
 import app.tether.core.Session
 import app.tether.core.SessionErrorCodes
+import app.tether.core.SessionDecision
 import app.tether.core.SessionHub
 import app.tether.core.SessionKey
 import app.tether.core.SessionLive
@@ -78,7 +80,10 @@ data class SessionChatUiState(
     val session: Session? get() = live?.session
     val readOnly: Boolean get() = agentId != null
     val heldByTerminal: Boolean get() = live?.heldByTerminal == true
-    /** An opencode session: no Shift+Tab, /model, /btw or message editing (those drive Claude Code's terminal). */
+    /** Another agent's session: no Shift+Tab, /btw or message editing (those drive Claude Code's terminal). */
+    val otherAgent: Boolean get() = session?.backend in Backends.others
+    val agentName: String get() = Backends.agentName(session?.backend)
+    /** opencode has no way to stop a session (Esc is all there is) or to switch its model. */
     val opencode: Boolean get() = session?.isOpencode == true
     /** No worker runs: the next message wakes it (same id). Unknown sessions count as retired. */
     val retired: Boolean get() = session?.process != SessionProcess.LIVE
@@ -93,7 +98,7 @@ data class SessionChatUiState(
             (live?.pending as? SessionPending.Dialog)?.let { return it }
             val s = session ?: return null
             // A hand-off has nothing on screen to answer: the composer is the answer, no empty key pad.
-            return if (!readOnly && s.needsYou && !s.handoff && !s.heldByTerminal && live?.pending == null) {
+            return if (!readOnly && !otherAgent && s.needsYou && !s.handoff && !s.heldByTerminal && live?.pending == null) {
                 SessionPending.Dialog(title = waitTitle(s.waitingFor))
             } else null
         }
@@ -186,7 +191,7 @@ class SessionChatViewModel(
         SessionChatUiState(
             ref = ref,
             agentId = agentId,
-            conversation = c.copy(pendingPermissions = withSessionSuggestions(c.pendingPermissions)),
+            conversation = c.copy(pendingPermissions = withSessionSuggestions(c.pendingPermissions, c.live?.session?.backend)),
             items = sessionChatItems(c, s.showThinking),
             machineName = m?.name,
             machineAccent = m?.accent ?: 0,
@@ -239,10 +244,10 @@ class SessionChatViewModel(
         out.asStateFlow()
     }
 
-    /** Claude Code's /model choices on the session's machine, for the model sheet (empty until known). */
+    /** The /model choices of the session's agent on its machine, for the model sheet (empty until known). */
     val models: StateFlow<List<ModelOption>> =
         if (agentId != null) MutableStateFlow(emptyList<ModelOption>()).asStateFlow()
-        else viewModelScope.modelsFor(hub, flowOf(ref.connectionId))
+        else viewModelScope.modelsFor(hub, flowOf(ref.connectionId), state.map { it.session?.backend }.distinctUntilChanged())
 
     init {
         bindDraft(composer, viewModelScope)
@@ -264,12 +269,13 @@ class SessionChatViewModel(
     private fun say(text: String) { _messages.trySend(text) }
 
     private fun describe(t: Throwable): String = when ((t as? RemoteException)?.code) {
-        SessionErrorCodes.EHELD -> "A terminal on ${state.value.machineName ?: "the machine"} has this session open — type /bg there to continue here"
-        SessionErrorCodes.ENODAEMON -> "Claude Code's background service isn't running on ${state.value.machineName ?: "the machine"}"
+        SessionErrorCodes.EHELD -> if (state.value.session?.isGrok == true) heldByTerminalText(state.value.machineName, grok = true) else "A terminal on ${state.value.machineName ?: "the machine"} has this session open — type /bg there to continue here"
+        SessionErrorCodes.ENODAEMON -> t.message?.trim()?.takeIf { it.isNotEmpty() && state.value.otherAgent }
+            ?: "Claude Code's background service isn't running on ${state.value.machineName ?: "the machine"}"
         // The helper says which: no such session, or a stopped one that needs a message to wake it.
         SessionErrorCodes.ENOSESSION -> t.message?.trim()?.takeIf { it.isNotEmpty() } ?: "This session no longer exists on the machine"
         // The helper says why: another prompt took its place, or the prompt isn't on the machine's screen.
-        SessionErrorCodes.ESTALE -> t.message?.trim()?.takeIf { it.isNotEmpty() } ?: "Claude moved on — that prompt isn't open any more"
+        SessionErrorCodes.ESTALE -> t.message?.trim()?.takeIf { it.isNotEmpty() } ?: "${state.value.agentName} moved on — that prompt isn't open any more"
         else -> t.message?.trim()?.takeIf { it.isNotEmpty() } ?: t::class.simpleName?.let { "Something went wrong ($it)" } ?: "Something went wrong"
     }
 
@@ -294,7 +300,7 @@ class SessionChatViewModel(
     /** Puts a sent message in the composer to edit; the next send replaces it (and everything after it). */
     fun startEdit(item: ChatItem.User) {
         val uuid = item.uuid ?: return
-        if (agentId != null || item.command || state.value.heldByTerminal || state.value.opencode) return
+        if (agentId != null || item.command || state.value.heldByTerminal || state.value.otherAgent) return
         val draft = _editing.value?.draft ?: composer.value.text
         _editing.value = EditingMessage(uuid = uuid, original = item.text, draft = draft)
         composer.value = TextFieldValue(item.text, TextRange(item.text.length))
@@ -372,8 +378,8 @@ class SessionChatViewModel(
      */
     private fun askAside(): Boolean {
         val question = btwQuestion(composer.value.text) ?: return false
-        if (state.value.opencode) {
-            say("/btw is a Claude Code command — opencode sessions don't have it")
+        if (state.value.otherAgent) {
+            say("/btw is a Claude Code command — ${state.value.agentName} sessions don't have it")
             return true
         }
         if (question.isEmpty()) {
@@ -426,7 +432,7 @@ class SessionChatViewModel(
     fun interrupt() = launchAction("Couldn't interrupt") { hub.interrupt(ref) }
 
     /** Shift+Tab needs a running session: a stopped one changes mode after a message wakes it. */
-    val modeChangeable: Boolean get() = agentId == null && !state.value.retired && !state.value.heldByTerminal && !state.value.opencode
+    val modeChangeable: Boolean get() = agentId == null && !state.value.retired && !state.value.heldByTerminal && !state.value.otherAgent
 
     /**
      * The mode chip: one Shift+Tab. Returns the mode it should land on (for the chip's toast); the helper
@@ -521,15 +527,17 @@ class SessionChatViewModel(
             try {
                 when (val r = sessionReplyFor(toolName, decision)) {
                     is SessionReply.Answer -> hub.answer(ref, r.decision, r.message, toolUseId = requestId.ifBlank { null })
-                    is SessionReply.Ask -> hub.ask(ref, r.answers)
-                    SessionReply.Dismiss -> hub.key(ref, listOf(SessionKey.Esc))
+                    is SessionReply.Ask -> hub.ask(ref, r.answers, toolUseId = requestId.ifBlank { null })
+                    // No terminal to press Esc in: a question that is denied is skipped.
+                    SessionReply.Dismiss -> if (state.value.session?.isGrok == true) hub.answer(ref, SessionDecision.DENY, null, toolUseId = requestId)
+                    else hub.key(ref, listOf(SessionKey.Esc))
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 // A question shows its error in its own panel, next to the Submit that failed: a snackbar hides behind it.
                 if (toolName == ASK_USER_QUESTION) local.update { it.copy(respondErrors = it.respondErrors + (requestId to describe(t))) }
-                else say("Couldn't answer Claude — ${describe(t)}")
+                else say("Couldn't answer ${state.value.agentName} — ${describe(t)}")
             } finally {
                 local.update { it.copy(respondingIds = it.respondingIds - requestId) }
             }
