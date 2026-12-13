@@ -859,7 +859,7 @@ class SshjManager(
             if [ -f "${'$'}OCS" ]; then printf 'OCVER=%s\n' "${'$'}(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "${'$'}OCS" | head -n 1)"; fi
             GH="${'$'}{GROK_HOME:-${'$'}HOME/.grok}"
             if [ -d "${'$'}GH" ]; then
-              for g in "${'$'}(command -v grok 2>/dev/null)" "${'$'}GH/bin/grok" "${'$'}HOME/.local/bin/grok" /usr/local/bin/grok /opt/homebrew/bin/grok; do
+              for g in "${'$'}GH/bin/grok" "${'$'}(command -v grok 2>/dev/null)" "${'$'}HOME/.local/bin/grok" /usr/local/bin/grok /opt/homebrew/bin/grok; do
                 if [ -x "${'$'}g" ]; then printf 'GROKVER=%s\n' "${'$'}("${'$'}g" --version 2>/dev/null </dev/null | head -n 1)"; break; fi
               done
             fi

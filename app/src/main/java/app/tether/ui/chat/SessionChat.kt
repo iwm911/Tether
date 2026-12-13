@@ -1,5 +1,6 @@
 package app.tether.ui.chat
 
+import app.tether.core.Backends
 import app.tether.core.ASK_USER_QUESTION
 import app.tether.core.AskAnswer
 import app.tether.core.ChatItem
@@ -170,8 +171,9 @@ internal fun mergePeers(items: List<ChatItem>, peers: List<PeerMessage>): List<C
  * The daemon's permission prompt offers "don't ask again"; the shared decision panel shows it as a
  * suggestion button. A question has no suggestions.
  */
-internal fun withSessionSuggestions(pending: List<ChatItem.Permission>): List<ChatItem.Permission> = pending.map { p ->
-    if (p.toolName == ASK_USER_QUESTION || p.suggestions.isNotEmpty()) p
+internal fun withSessionSuggestions(pending: List<ChatItem.Permission>, backend: String? = null): List<ChatItem.Permission> = pending.map { p ->
+    if (backend == Backends.GROK) p // it says itself what can be allowed for good (SessionPending.Permission.alwaysLabel)
+    else if (p.toolName == ASK_USER_QUESTION || p.suggestions.isNotEmpty()) p
     else p.copy(suggestions = listOf(PermissionSuggestion(ALWAYS_ALLOW_SENTINEL, "Yes, and don't ask again")))
 }
 

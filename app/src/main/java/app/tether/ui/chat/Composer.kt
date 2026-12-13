@@ -503,12 +503,13 @@ fun Composer(
                             Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Attach image", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
+                    val agentName = LocalAgentName.current
                     IconButton(
                         onClick = {
                             haptics.tick()
                             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
                                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to Claude")
+                                .putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to $agentName")
                             try {
                                 dictation.launch(intent)
                             } catch (e: ActivityNotFoundException) {
@@ -592,7 +593,7 @@ private fun SendButton(action: SendAction, sending: Boolean, onClick: () -> Unit
             .clickable(
                 enabled = action != SendAction.IDLE && !sending,
                 role = Role.Button,
-                onClickLabel = if (action == SendAction.STOP) "Stop Claude" else "Send",
+                onClickLabel = if (action == SendAction.STOP) "Stop ${LocalAgentName.current}" else "Send",
                 onClick = onClick,
             )
             .semantics { contentDescription = if (action == SendAction.STOP) "Stop" else "Send" },

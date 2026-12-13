@@ -387,8 +387,8 @@ class HelperClaudeRemote internal constructor(
         return sessionOf(out, "session").copy(connectionId = connectionId)
     }
 
-    override suspend fun ask(connectionId: String, sessionId: String, answers: List<app.tether.core.AskAnswer>): Session {
-        val out = sessionHelper(connectionId, listOf("ask", sessionId), SessionProtocol.askBody(answers), timeoutMs = 120_000)
+    override suspend fun ask(connectionId: String, sessionId: String, answers: List<app.tether.core.AskAnswer>, toolUseId: String?): Session {
+        val out = sessionHelper(connectionId, listOf("ask", sessionId), SessionProtocol.askBody(answers, toolUseId), timeoutMs = 120_000)
         return sessionOf(out, "session").copy(connectionId = connectionId)
     }
 

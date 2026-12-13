@@ -228,7 +228,7 @@ fun SessionChatScreen(
     }
 
     val bg = MaterialTheme.colorScheme.background
-    CompositionLocalProvider(LocalPlanName provides plan) {
+    CompositionLocalProvider(LocalPlanName provides plan, LocalAgentName provides state.agentName) {
     Box(
         Modifier
             .fillMaxSize()
@@ -341,7 +341,7 @@ fun SessionChatScreen(
                             if (!state.readOnly && !state.heldByTerminal && !state.otherAgent) vm::startEdit else null
                         CompositionLocalProvider(
                             LocalChatCwd provides conv.cwd, LocalSubagentLinks provides subagentLinks,
-                            LocalWorkflowAgents provides workflowAgents, LocalEditMessage provides onEdit, LocalAgentName provides state.agentName,
+                            LocalWorkflowAgents provides workflowAgents, LocalEditMessage provides onEdit,
                         ) {
                             FileLinkHost(remoteFiles, base = conv.cwd) {
                                 ChatList(
@@ -382,14 +382,12 @@ fun SessionChatScreen(
                 if (dialog != null) {
                     SessionDialogPanel(dialog, busy = state.pressing, onKeys = vm::pressKeys)
                 } else {
-                    CompositionLocalProvider(LocalAgentName provides state.agentName) {
-                        DecisionPanel(
-                            pending = conv.pendingPermissions,
-                            respondingIds = respondingIds,
-                            onRespond = onRespond,
-                            respondErrors = state.respondErrors,
-                        )
-                    }
+                    DecisionPanel(
+                        pending = conv.pendingPermissions,
+                        respondingIds = respondingIds,
+                        onRespond = onRespond,
+                        respondErrors = state.respondErrors,
+                    )
                 }
                 val s = state.session
                 AnimatedVisibility(s != null && s.needsYou && s.handoff && dialog == null, enter = fadeIn() + expandVertically(), exit = fadeOut() + shrinkVertically()) {
@@ -419,7 +417,6 @@ fun SessionChatScreen(
                                 EditingBanner(e.original, e.restoreCode, onRestoreCode = vm::setRestoreCode, onCancel = vm::cancelEdit)
                             }
                         }
-                        CompositionLocalProvider(LocalAgentName provides state.agentName) {
                         Composer(
                         state = vm.composer,
                         onSend = vm::send,
@@ -445,7 +442,6 @@ fun SessionChatScreen(
                         hint = sessionComposerHint(state),
                         onError = { msg -> scope.launch { snackbar.showSnackbar(msg) } },
                     )
-                        }
                     }
                 }
             }

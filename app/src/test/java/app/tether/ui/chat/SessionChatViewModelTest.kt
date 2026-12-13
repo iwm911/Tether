@@ -1,5 +1,6 @@
 package app.tether.ui.chat
 
+import app.tether.core.Backends
 import app.tether.core.AppSettings
 import app.tether.core.AskAnswer
 import androidx.compose.ui.text.input.TextFieldValue
@@ -91,7 +92,7 @@ class SessionChatViewModelTest {
             return landed ?: mode
         }
         override suspend fun answer(ref: SessionRef, decision: SessionDecision, message: String?, toolUseId: String?) = record("answer ${decision.wire} ${message ?: "-"}${toolUseId?.let { " $it" } ?: ""}")
-        override suspend fun ask(ref: SessionRef, answers: List<AskAnswer>) = record("ask ${answers.map { it.choices }}")
+        override suspend fun ask(ref: SessionRef, answers: List<AskAnswer>, toolUseId: String?) = record("ask ${answers.map { it.choices }} $toolUseId")
         override suspend fun interrupt(ref: SessionRef) = record("interrupt")
         var btwGate: CompletableDeferred<String>? = null
         override suspend fun btw(ref: SessionRef, question: String): String {
@@ -454,7 +455,30 @@ class SessionChatViewModelTest {
         vm.respond("toolu_Q", PermissionDecision.Deny("The user chose not to answer."))
         advanceUntilIdle()
         // Answers name the prompt they answer: the helper refuses (ESTALE) if another one is open by then.
-        assertEquals(listOf("answer allow_always - toolu_P", "answer deny not prod toolu_P", "ask [[0]]", "key esc"), hub.calls)
+        assertEquals(listOf("answer allow_always - toolu_P", "answer deny not prod toolu_P", "ask [[0]] toolu_Q", "key esc"), hub.calls)
+    }
+
+    @Test
+    fun grokPromptsNameWhatTheyAnswerAndNeedNoTerminal() = runTest(dispatcher) {
+        fun grok(p: SessionPending?) = session(state = SessionState.NEEDS_YOU, pending = p).copy(backend = Backends.GROK)
+        val hub = FakeHub(stateWith(grok(SessionPending.Question(toolUseId = "call-q", inputJson = "{\"questions\":[]}"))))
+        val vm = vm(hub)
+        advanceUntilIdle()
+        vm.respond("call-q", PermissionDecision.Deny("The user chose not to answer."))
+        advanceUntilIdle()
+        assertEquals(listOf("answer deny - call-q"), hub.calls)
+
+        // Only what Grok itself offers to allow for good, in its words.
+        hub.conv.value = stateWith(grok(SessionPending.Permission("call-1", "Bash", alwaysLabel = "Always allow bash commands")).copy(updatedAt = 3))
+        advanceUntilIdle()
+        assertEquals(listOf("Always allow bash commands"), vm.state.value.conversation.pendingPermissions.single().suggestions.map { it.label })
+        hub.conv.value = stateWith(grok(SessionPending.Permission("call-2", "ExitPlanMode")).copy(updatedAt = 4))
+        advanceUntilIdle()
+        assertTrue(vm.state.value.conversation.pendingPermissions.single().suggestions.isEmpty())
+        // Waiting on something unknown: no key pad, there is no terminal to press keys in.
+        hub.conv.value = stateWith(grok(null).copy(updatedAt = 5))
+        advanceUntilIdle()
+        assertNull(vm.state.value.dialog)
     }
 
     @Test

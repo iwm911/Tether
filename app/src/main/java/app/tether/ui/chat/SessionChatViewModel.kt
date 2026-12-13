@@ -16,6 +16,7 @@ import app.tether.core.PermissionMode
 import app.tether.core.RunStatus
 import app.tether.core.Session
 import app.tether.core.SessionErrorCodes
+import app.tether.core.SessionDecision
 import app.tether.core.SessionHub
 import app.tether.core.SessionKey
 import app.tether.core.SessionLive
@@ -97,7 +98,7 @@ data class SessionChatUiState(
             (live?.pending as? SessionPending.Dialog)?.let { return it }
             val s = session ?: return null
             // A hand-off has nothing on screen to answer: the composer is the answer, no empty key pad.
-            return if (!readOnly && s.needsYou && !s.handoff && !s.heldByTerminal && live?.pending == null) {
+            return if (!readOnly && !otherAgent && s.needsYou && !s.handoff && !s.heldByTerminal && live?.pending == null) {
                 SessionPending.Dialog(title = waitTitle(s.waitingFor))
             } else null
         }
@@ -190,7 +191,7 @@ class SessionChatViewModel(
         SessionChatUiState(
             ref = ref,
             agentId = agentId,
-            conversation = c.copy(pendingPermissions = withSessionSuggestions(c.pendingPermissions)),
+            conversation = c.copy(pendingPermissions = withSessionSuggestions(c.pendingPermissions, c.live?.session?.backend)),
             items = sessionChatItems(c, s.showThinking),
             machineName = m?.name,
             machineAccent = m?.accent ?: 0,
@@ -526,8 +527,10 @@ class SessionChatViewModel(
             try {
                 when (val r = sessionReplyFor(toolName, decision)) {
                     is SessionReply.Answer -> hub.answer(ref, r.decision, r.message, toolUseId = requestId.ifBlank { null })
-                    is SessionReply.Ask -> hub.ask(ref, r.answers)
-                    SessionReply.Dismiss -> hub.key(ref, listOf(SessionKey.Esc))
+                    is SessionReply.Ask -> hub.ask(ref, r.answers, toolUseId = requestId.ifBlank { null })
+                    // No terminal to press Esc in: a question that is denied is skipped.
+                    SessionReply.Dismiss -> if (state.value.session?.isGrok == true) hub.answer(ref, SessionDecision.DENY, null, toolUseId = requestId)
+                    else hub.key(ref, listOf(SessionKey.Esc))
                 }
             } catch (ce: CancellationException) {
                 throw ce

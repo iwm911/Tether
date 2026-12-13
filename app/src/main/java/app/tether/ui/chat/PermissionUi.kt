@@ -167,6 +167,10 @@ internal fun summarizePermission(toolName: String, inputJson: String): Permissio
     val target = label?.target.orEmpty()
     val icon = label?.icon
     return when (toolName) {
+        "ExitPlanMode" -> PermissionSummary(
+            action = "go ahead with this plan?", verb = verb, target = target, icon = icon,
+            command = obj.str("plan") ?: "The plan is empty",
+        )
         "Bash", "BashOutput" -> PermissionSummary(
             action = "run a command", verb = verb, target = target.ifEmpty { obj.str("command").orEmpty() }, icon = icon,
             command = obj.str("command"), note = obj.str("description"),
@@ -664,7 +668,7 @@ private fun DecisionBody(
                 modifier = Modifier.weight(1f),
             )
             PrimaryButton(
-                if (message != null) "Send" else "Allow once",
+                if (message != null) "Send" else if (item.toolName == "ExitPlanMode") "Approve" else "Allow once",
                 onClick = { haptics.confirm(); pressed = "allow"; onRespond(item.requestId, PermissionDecision.Allow()) },
                 enabled = !responding,
                 loading = responding && pressed == "allow",

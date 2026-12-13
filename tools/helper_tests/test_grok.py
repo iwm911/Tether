@@ -80,6 +80,7 @@ class FakeLeader(object):
         self.got = []       # every message from a client, in order
         self.silent = False
         self.refuse_prompt = None
+        self.refuse_resume = set()
         self.on_new = None
         self.conns = []
         self.lock = threading.Lock()
@@ -143,6 +144,8 @@ class FakeLeader(object):
             if self.on_new:
                 self.on_new(NEW)
             ok({"sessionId": NEW})
+        elif m == "session/resume" and sid in self.refuse_resume:
+            self.send(c, {"id": o["id"], "error": {"code": -32603, "message": "Internal error"}})
         elif m == "session/resume":
             self.resident.setdefault(sid, {})
             ok({})
@@ -297,7 +300,7 @@ class GrokTest(unittest.TestCase):
         p = by[SID]["pending"]
         self.assertEqual((p["kind"], p["toolName"], p["toolUseId"]), ("permission", "Bash", "call-1"))
         self.assertEqual(json.loads(p["inputJson"])["command"], "echo hi")
-        self.assertEqual((p["summary"], p["alwaysLabel"]), ("echo hi", "Yes, and don't ask again for bash commands"))
+        self.assertEqual((p["summary"], p["alwaysLabel"]), ("echo hi", "Always allow bash commands"))
 
     def test_a_turn_whose_process_is_gone_is_not_working(self):
         self.session(events=[self.started()])
@@ -338,6 +341,66 @@ class GrokTest(unittest.TestCase):
             p.kill()
             p.wait()
             p.stdout.close()
+
+    def test_a_slow_grok_does_not_hold_up_the_other_agents(self):
+        self.session(events=[self.started(), self.WAITING])
+        self.start_leader(SID).silent = True
+        at = time.time()
+        self.run_main(["sessions"])
+        self.assertLess(time.time() - at, 3.0)
+        p = subprocess.Popen([sys.executable, HELPER_PATH, "watch"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             env=dict(os.environ, HOME=self.home))
+        try:
+            at = time.time()
+            self.assertIn("snapshot", p.stdout.readline().decode())
+            self.assertLess(time.time() - at, 2.0)
+            self.assertIn(SID, p.stdout.readline().decode())  # what the disk says, once Grok was given up on
+        finally:
+            p.kill()
+            p.wait()
+            p.stdout.close()
+
+    def two_waiting(self):
+        self.session(events=[self.started(), self.WAITING])
+        self.session(SID2, events=[self.started(), self.WAITING])
+        leader = self.start_leader(SID, SID2)
+        leader.open[SID] = permission(SID, "call-1")
+        leader.open[SID2] = permission(SID2, "call-2")
+        return leader
+
+    def states(self, lister):
+        return {s["sessionId"]: (s["state"], (s["pending"] or {}).get("toolUseId")) for s in lister.sessions()}
+
+    def test_each_session_shows_its_own_request(self):
+        leader = self.two_waiting()
+        handle = leader.handle
+
+        def noisy(c, o):  # whoever joins one session also hears the other one's request first
+            if o.get("method") == "session/resume":
+                sid = o["params"]["sessionId"]
+                leader.send(c, leader.open[SID2 if sid == SID else SID])
+            handle(c, o)
+        leader.handle = noisy
+        self.assertEqual(self.states(self.h.GkLister()), {SID: ("needs_you", "call-1"), SID2: ("needs_you", "call-2")})
+
+    def test_one_session_that_cannot_be_asked_about_hides_no_other(self):
+        leader = self.two_waiting()
+        leader.refuse_resume.add(SID)
+        leader.resident[SID] = {"activity": "needs_input"}
+        self.assertEqual(self.states(self.h.GkLister()), {SID: ("needs_you", None), SID2: ("needs_you", "call-2")})
+
+    def test_a_wait_ends_with_the_leader(self):
+        self.two_waiting()
+        lister = self.h.GkLister()
+        self.assertEqual(self.states(lister)[SID][0], "needs_you")
+        self.leader.close()
+        self.leader = None
+        self.assertEqual(self.states(lister), {SID: ("idle", None), SID2: ("idle", None)})
+
+    def test_a_dead_turn_of_a_reloaded_session_is_not_working(self):
+        self.session(events=[self.started()])
+        self.start_leader(SID).resident[SID] = {"activity": "idle"}
+        self.assertEqual(self.h.gk_sessions()[0]["state"], "idle")
 
     def hold_in_terminal(self, sid):
         with open(os.path.join(self.grok, "active_sessions.json"), "w") as f:
@@ -408,6 +471,39 @@ class GrokTest(unittest.TestCase):
         self.run_main(["send", SID], {"text": "go on"})
         self.assertEqual(self.mode_calls(), [(False, False)])
 
+    LONG = [{"type": "phase_changed", "phase": "streaming_text"}] * 3000  # more than one tail read
+
+    def test_the_mode_of_a_long_finished_turn_is_found(self):
+        self.session(events=[self.started(True)] + self.LONG + [{"type": "turn_ended", "outcome": "completed"}])
+        t = self.h.gk_turn(self.files[SID])
+        self.assertEqual((t["running"], t["yolo"], t["started"] > 0), (False, True, True))
+
+    def test_always_approve_switched_off_before_a_long_turn_stays_off(self):
+        self.session(events=[self.started(True), {"type": "turn_ended"}, {"type": "yolo_toggled", "enabled": False},
+                             self.started(False)] + self.LONG + [{"type": "turn_ended", "outcome": "completed"}])
+        self.h.gk_remember(self.h.GK_MODES_PATH, SID, "bypassPermissions")
+        self.start_leader()
+        self.run_main(["send", SID], {"text": "go on"})
+        self.assertEqual(self.leader.sent("session/resume")[0]["_meta"], {"yoloMode": False})
+        self.assertEqual(self.mode_calls(), [(False, False)])
+
+    def test_the_phones_mode_wins_over_another_window(self):
+        self.session()
+        self.h.gk_remember(self.h.GK_MODES_PATH, SID, "default")
+        leader = self.start_leader(SID)
+        leader.resident[SID] = {"yolo": True}
+        self.run_main(["send", SID], {"text": "go on"})
+        self.assertEqual(self.mode_calls(), [(False, False)])
+        m = leader.methods()
+        self.assertLess(m.index("_x.ai/yolo_mode_changed"), m.index("session/prompt"))
+
+    def test_always_approve_sent_from_the_phone_is_remembered(self):
+        self.session(events=[self.started(True), {"type": "turn_ended", "outcome": "completed"}])
+        self.start_leader(SID)
+        for word, mode in (("on", "bypassPermissions"), ("off", "default")):
+            self.run_main(["send", SID], {"text": "/always-approve " + word})
+            self.assertEqual(self.h.gk_mode(SID, self.files[SID]), mode)
+
     def test_a_loaded_session_keeps_the_mode_it_is_in(self):
         self.session()
         leader = self.start_leader(SID)
@@ -460,6 +556,18 @@ class GrokTest(unittest.TestCase):
         self.assertEqual(self.refused(["answer", SID], {"toolUseId": "call-1", "decision": "allow"}), "ESTALE")
         self.assertEqual(leader.answers(), [])
 
+    def test_an_answer_names_its_prompt(self):
+        leader = self.waiting(question(SID))
+        self.assertEqual(self.refused(["ask", SID], {"answers": [{"choices": [0]}]}), "EINVAL")
+        self.assertEqual(self.refused(["ask", SID], {"toolUseId": "call-old", "answers": [{"choices": [0]}]}), "ESTALE")
+        self.assertEqual(leader.answers(), [])
+
+    def test_a_late_answer_does_not_wake_a_session(self):
+        self.session(events=[self.started(), self.WAITING])
+        leader = self.start_leader()
+        self.assertEqual(self.refused(["answer", SID], {"toolUseId": "call-1", "decision": "allow"}), "ESTALE")
+        self.assertNotIn("session/resume", leader.methods())
+
     def test_questions(self):
         leader = self.waiting(question(SID))
         s, = [x for x in self.h.gk_sessions()]
@@ -470,7 +578,7 @@ class GrokTest(unittest.TestCase):
 
     def test_skipping_a_question(self):
         leader = self.waiting(question(SID))
-        self.run_main(["key", SID], {"keys": ["esc"]})
+        self.run_main(["answer", SID], {"toolUseId": "call-q", "decision": "deny"})
         self.assertEqual(leader.answers(), [{"outcome": "cancelled"}])
 
     def test_plans(self):
@@ -483,6 +591,13 @@ class GrokTest(unittest.TestCase):
         self.assertEqual(leader.answers(), [{"outcome": "cancelled", "feedback": "shorter"}, {"outcome": "approved"}])
         self.assertEqual(leader.sent("session/prompt"), [])  # the feedback goes with the answer
         self.assertEqual(self.h.gk_mode(SID, self.files[SID]), "default")
+
+    def test_a_plan_approved_in_bypass_stays_in_bypass(self):
+        self.h.gk_remember(self.h.GK_MODES_PATH, SID, "bypassPermissions")
+        self.session(events=[self.started(True), self.WAITING])
+        self.start_leader(SID).open[SID] = plan(SID)
+        self.run_main(["answer", SID], {"toolUseId": "call-p", "decision": "allow"})
+        self.assertEqual(self.h.gk_mode(SID, self.files[SID]), "bypassPermissions")
 
     def test_interrupt_and_stop(self):
         self.session(events=[self.started()])
@@ -507,14 +622,14 @@ class GrokTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(d, "updates.jsonl")))  # Grok keeps it
         self.updates(SID, {"sessionUpdate": "hook_execution"})  # what Grok writes while closing it
         self.assertEqual(self.h.gk_sessions(), [])
-        self.events(SID, dict(self.started(), ts="2126-12-13T08:10:17.870Z"))
+        self.events(SID, dict(self.started(), ts="2126-12-13T08:10:17.870Z"), *(self.LONG + [{"type": "turn_ended"}]))
         self.assertEqual([s["sessionId"] for s in self.h.gk_sessions()], [SID])
         self.assertEqual(self.grok_calls(), [])
 
     def test_what_grok_has_no_equivalent_for(self):
         self.session()
         for cmd in ("key", "btw", "rewind"):
-            self.assertEqual(self.refused([cmd, SID], {"keys": ["shift-tab"], "text": "x"}), "EINVAL", cmd)
+            self.assertEqual(self.refused([cmd, SID], {"keys": ["esc"], "text": "x"}), "EINVAL", cmd)
 
     def test_models_commands_and_version(self):
         self.leader = FakeLeader(os.path.join(self.grok, "private.sock"))
@@ -731,6 +846,13 @@ class GrokTest(unittest.TestCase):
         evs = self.follow([(lambda e: any(x["e"] == "caughtUp" for x in e), lambda: None)])
         self.assertEqual(len([e for e in evs if e["e"] == "line"]), 6)  # 5 and the title
         self.assertEqual(leader.got, [])
+
+    def test_follow_of_a_dead_turn_does_not_keep_starting_grok(self):
+        self.session(events=[self.started(), self.WAITING])
+        self.start_leader()  # up, but it doesn't have the session
+        end = time.time() + 4
+        self.follow([(lambda e: time.time() > end, lambda: None)])
+        self.assertLessEqual(len(self.grok_calls()), 2)
 
     def test_follow_outlives_the_leader(self):
         self.session(events=[self.started()])

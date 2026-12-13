@@ -270,6 +270,7 @@ fun NewAgentScreen(
                     ModeStep(
                         selected = state.mode,
                         modes = modesOf(state.backend),
+                        agent = Backends.agentName(state.backend),
                         onSelect = { m ->
                             if (m == PermissionMode.BYPASS && state.mode != PermissionMode.BYPASS) confirmBypass = true
                             else { haptics.tick(); vm.selectMode(m) }
@@ -503,7 +504,7 @@ private fun FolderStep(state: NewAgentUiState, onPick: (String) -> Unit, onBrows
                         } else {
                             Column {
                                 Text("Choose a folder", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                Text("Where should Claude work?", style = MaterialTheme.typography.bodySmall, color = TetherTheme.colors.faint)
+                                Text("Where should ${Backends.agentName(state.backend)} work?", style = MaterialTheme.typography.bodySmall, color = TetherTheme.colors.faint)
                             }
                         }
                     } else {
@@ -657,7 +658,7 @@ private fun ModelStep(selected: String, models: List<ModelOption>, backend: Stri
 // ───────────────────────────── Permission mode ─────────────────────────────
 
 @Composable
-private fun ModeStep(selected: PermissionMode, modes: List<PermissionMode>, onSelect: (PermissionMode) -> Unit) {
+private fun ModeStep(selected: PermissionMode, modes: List<PermissionMode>, agent: String, onSelect: (PermissionMode) -> Unit) {
     Column(Modifier.selectableGroup(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
         modes.forEach { m ->
             val isSel = m == selected
@@ -688,7 +689,7 @@ private fun ModeStep(selected: PermissionMode, modes: List<PermissionMode>, onSe
                             Icon(Icons.Rounded.Warning, null, tint = TetherTheme.colors.warning, modifier = Modifier.size(15.dp))
                         }
                     }
-                    Text(m.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(m.description.replace("Claude", agent), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }

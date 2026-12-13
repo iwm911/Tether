@@ -18,7 +18,7 @@ class GrokSessionTest {
     private val line = """{"snapshot":[{"sessionId":"01a26e73-e121-71b0-89dd-8eab82b02621","short":"01a26e73","backend":"grok",""" +
         """"cwd":"/work/gk","name":"Say hi","intent":null,"state":"needs_you","waitingFor":"echo hi","handoff":false,""" +
         """"pending":{"kind":"permission","toolUseId":"call-1","toolName":"Bash","summary":"echo hi","inputJson":"{}",""" +
-        """"alwaysLabel":"Yes, and don't ask again for bash commands"},"process":"live","heldBy":"daemon","startedAt":1,""" +
+        """"alwaysLabel":"Always allow bash commands"},"process":"live","heldBy":"daemon","startedAt":1,""" +
         """"updatedAt":2,"tokens":null,"model":"grok-4.7","permissionMode":"default"}]}"""
 
     @Test
@@ -28,7 +28,7 @@ class GrokSessionTest {
         assertFalse(s.isOpencode)
         assertEquals(SessionState.NEEDS_YOU, s.state)
         assertEquals("Grok", s.agentName)
-        assertEquals("Yes, and don't ask again for bash commands", (s.pending as SessionPending.Permission).alwaysLabel)
+        assertEquals("Always allow bash commands", (s.pending as SessionPending.Permission).alwaysLabel)
         assertEquals(listOf("Claude", "opencode", "Grok"), listOf(null, Backends.OPENCODE, Backends.GROK).map(Backends::agentName))
     }
 

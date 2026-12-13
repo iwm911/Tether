@@ -672,7 +672,7 @@ class DefaultSessionHubTest {
             lastAnswerToolUseId = toolUseId
             return writeResult!!
         }
-        override suspend fun ask(connectionId: String, sessionId: String, answers: List<AskAnswer>): Session {
+        override suspend fun ask(connectionId: String, sessionId: String, answers: List<AskAnswer>, toolUseId: String?): Session {
             lastAsk = answers
             return writeResult!!
         }
