@@ -8787,6 +8787,9 @@ class GkLister(object):
         now = time.time()
         out, due = {}, []
         for sid, d, turn in todo:
+            if gk_outlived(d, turn):
+                out[sid] = ("idle", None)
+                continue
             hit = self.asked.get(sid)
             if hit and hit[0] == turn["mark"]:
                 out[sid] = hit[2:]
@@ -8861,8 +8864,6 @@ class GkLister(object):
                     state = "needs_you" if turn["waiting"] else "working"
                 elif sid in asked:
                     state, pending = asked[sid]
-                elif gk_outlived(d, turn):
-                    state = "idle"
                 elif turn["waiting"] and not unsure:
                     continue
                 else:
@@ -9212,7 +9213,7 @@ class GkFollower(object):
         if not running or now < self.next_try:
             return
         self.next_try = now + 2.0
-        if self.sid in gk_terminals() or not gk_leader_up():
+        if self.sid in gk_terminals() or not gk_leader_up() or gk_outlived(self.dir, turn):
             return
         c = None
         try:
@@ -9226,7 +9227,7 @@ class GkFollower(object):
                 if pending:
                     self.open[pending["toolUseId"]] = pending
             self.client, c = c, None
-            if turn["running"]:
+            if gk_turn(self.dir)["running"]:  # it may have ended while we joined
                 self.set_status(u"Working…")
         except HelperError:
             pass

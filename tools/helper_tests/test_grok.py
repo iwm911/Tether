@@ -457,7 +457,26 @@ class GrokTest(unittest.TestCase):
         self.start_leader(SID)
         self.assertEqual({s["sessionId"]: s["state"] for s in self.h.GkLister().sessions(ask=False)},
                          {SID: "working", SID2: "idle"})
+        self.assertEqual(self.h.gk_session_now(SID2)["state"], "idle")
+        self.h.GkFollower(SID2, self.files[SID2]).attach()
         self.assertEqual(self.grok_calls(), [])
+
+    def test_follow_of_a_turn_that_ends_while_joining(self):
+        self.session(events=[self.started()])
+        leader = self.start_leader(SID)
+        handle = leader.handle
+
+        def ending(c, o):
+            if o.get("method") == "session/resume":
+                self.events(SID, {"type": "turn_ended", "outcome": "completed"})
+            handle(c, o)
+        leader.handle = ending
+        f = self.h.GkFollower(SID, self.files[SID])
+        with redirect_stdout(io.StringIO()):
+            f.attach()
+        self.assertIsNotNone(f.client)
+        self.assertIsNone(f.status)
+        f.detach()
 
     def test_follow_keeps_a_background_subagents_prompt_when_the_turn_ends(self):
         self.session(events=[self.started()])
