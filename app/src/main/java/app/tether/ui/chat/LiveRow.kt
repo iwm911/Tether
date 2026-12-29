@@ -115,7 +115,10 @@ internal fun LiveRow(
                 while (behind()) withFrameNanos { now ->
                     val dt = ((now - last) / 1e9f).coerceIn(0f, 0.05f)
                     last = now
-                    if (!isFollowing()) { settle(); return@withFrameNanos }
+                    // A reply that is still being written glides even when the list isn't following (the reader
+                    // reopened it mid-stream, holding their place): room() keeps what is on screen still. Only the
+                    // final landing of a held, no-longer-writing row takes its height at once, below the fold.
+                    if (settleAtOnce(following = isFollowing(), writing = writing)) { settle(); return@withFrameNanos }
                     if (h.shown > h.natural) { h.shown = h.natural; return@withFrameNanos }
                     if (goal != h.natural) {
                         goal = h.natural
@@ -151,6 +154,14 @@ internal fun LiveRow(
             },
     ) { content() }
 }
+
+/**
+ * Whether a growing row takes its full height in one step (below the fold, nothing on screen moves) rather than
+ * gliding. Following, it always glides. Not following, a reply still being [writing] keeps gliding too — room()
+ * keeps the reader's view still — so reopening a session mid-stream streams smoothly instead of jumping a chunk at
+ * a time; only its final landing, once it is no longer being written, settles at once.
+ */
+internal fun settleAtOnce(following: Boolean, writing: Boolean): Boolean = !following && !writing
 
 /** A chunk is spread over about the time until the next one. */
 private const val GLIDE_S = 0.9f
