@@ -31,6 +31,13 @@ class ReadingPositionsTest {
         assertFalse(ChatItem.User(key = "local:3", text = "other", uuid = "def").isAt(sent.placeKey))
     }
 
+    @Test fun aRowBehindTheComposerIsNotTheReadingPosition() {
+        val rows = listOf(0 to "__footer", 1 to "u:new", 2 to "msg:reading", 3 to "msg:older")
+        assertEquals(2 to "msg:reading", anchorRow(rows, first = 2)) // 0 and 1 lie in the padding under the composer
+        assertEquals(1 to "u:new", anchorRow(rows, first = 0)) // at the live end the footer is no message
+        assertNull(anchorRow(listOf(0 to "__footer"), first = 0))
+    }
+
     @Test fun keysSessionsAndSubagentsApart() {
         assertNotEquals(ReadingPositions.session("c", "s"), ReadingPositions.session("c", "s", "agent"))
     }

@@ -262,10 +262,11 @@ internal fun ChatList(
     // ── Reading position: reopen where the user stopped, not at the end ──
     fun capture(): ReadingAnchor? {
         val newest = currentItems.lastOrNull()?.placeKey ?: return null
-        val row = listState.layoutInfo.visibleItemsInfo.firstOrNull { (it.key as? String)?.startsWith("__") == false } ?: return null
-        val offset = if (row.index == listState.firstVisibleItemIndex) listState.firstVisibleItemScrollOffset else 0
+        val first = listState.firstVisibleItemIndex
+        val row = anchorRow(listState.layoutInfo.visibleItemsInfo.map { it.index to it.key }, first) ?: return null
+        val offset = if (row.first == first) listState.firstVisibleItemScrollOffset else 0
         // The message's own key: its row's key is the draft's if it streamed, which no later visit knows.
-        val key = currentItems.firstOrNull { it.rowKey == row.key }?.placeKey ?: return null
+        val key = currentItems.firstOrNull { it.rowKey == row.second }?.placeKey ?: return null
         return ReadingAnchor(key, offset, newest, following = follow && !listState.canScrollBackward)
     }
     fun save() {
@@ -448,6 +449,13 @@ internal fun ChatList(
         }
     }
 }
+
+/**
+ * The (index, key) row a reading position is measured from: the list's own first row ([first], what its scroll offset
+ * belongs to), or the nearest message above it. [rows] also has rows wholly behind the composer: those come before it.
+ */
+internal fun anchorRow(rows: List<Pair<Int, Any>>, first: Int): Pair<Int, Any>? =
+    rows.firstOrNull { (index, key) -> index >= first && (key as? String)?.startsWith("__") == false }
 
 @Composable
 private fun JumpPill(hasNew: Boolean, onClick: () -> Unit) {
