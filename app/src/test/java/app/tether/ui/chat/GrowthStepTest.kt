@@ -23,3 +23,22 @@ class GrowthStepTest {
         assertEquals(GrowthStep.Glide(110), growthStep(shown = 100, natural = 400, stepPx = 10, room = null))
     }
 }
+
+class SettleAtOnceTest {
+    @Test
+    fun followingAlwaysGlides() {
+        assertEquals(false, settleAtOnce(following = true, writing = true))
+        assertEquals(false, settleAtOnce(following = true, writing = false))
+    }
+
+    @Test
+    fun aReplyStillBeingWrittenGlidesEvenWhileHeld() {
+        // Reopened mid-stream (not following, still writing): glide, not a per-chunk jump.
+        assertEquals(false, settleAtOnce(following = false, writing = true))
+    }
+
+    @Test
+    fun aHeldLandedRowTakesItsHeightAtOnce() {
+        assertEquals(true, settleAtOnce(following = false, writing = false))
+    }
+}
