@@ -448,6 +448,26 @@ class OpencodeTest(unittest.TestCase):
                          [("status", "Compacting\u2026"), ("line", "msg_c1:command"),
                           ("status", "Working\u2026"), ("line", "msg_c1"), ("status", None)])
 
+    def test_follow_that_joins_a_compaction_says_so_only_while_it_runs(self):
+        self.fake.messages = [USER, dict(COMPACTION, status="running", summary="")]
+        for active, verb in (({SID: {"type": "running"}}, "Compacting\u2026"), ({}, None)):  # {}: opencode died in it
+            self.fake.active = active
+            f = self.h.OcFollower(SID)
+            with redirect_stdout(io.StringIO()):
+                f.sync(full=True)
+            self.assertEqual(f.status, verb)
+
+    def test_follow_without_history_is_not_caught_up(self):
+        f = self.h.OcFollower(SID)
+
+        def down(*a, **k):
+            raise self.h.OcUnavailable("down")
+        self.h.oc_messages = down
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(self.h.OcUnavailable):
+            f.run()
+        self.assertNotIn("caughtUp", out.getvalue())
+
     def test_event_session_id(self):
         self.assertEqual(self.h.oc_event_session({"data": {"sessionID": SID}}), SID)
         self.assertEqual(self.h.oc_event_session({"data": {"form": {"sessionID": SID}}}), SID)

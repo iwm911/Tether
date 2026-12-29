@@ -7914,18 +7914,21 @@ class OcFollower(object):
             self.retrying = False
             self.set_status("Working…" if self.sid in oc_active() else None)
 
-    def sync(self, full=False):
+    def sync(self, full=False, first=False):
         try:
             msgs = oc_messages(self.sid) if full else oc_messages(self.sid, newest=40)
             if not full and len(msgs) >= 40 and \
                     any(l.get("uuid") not in self.seen for l in oc_lines(msgs[0], self.sid, self.cwd)):
                 msgs = oc_messages(self.sid)  # more is new than the newest 40: read them all
         except OcUnavailable:
+            if first:
+                raise  # no history, no caughtUp: the app tries again
             return
         self.emit_lines(msgs)
         self.show_retry(msgs)
         last = msgs[-1] if msgs and isinstance(msgs[-1], dict) else {}
-        if last.get("type") == "compaction" and last.get("status") == "running":
+        if last.get("type") == "compaction" and last.get("status") == "running" and \
+                self.status != OC_COMPACTING and self.sid in oc_active():
             self.set_status(OC_COMPACTING)  # already under way when the follow began
 
     def set_status(self, verb):
@@ -7989,7 +7992,7 @@ class OcFollower(object):
             events = OcEvents()  # before the history: nothing that happens meanwhile is missed
         except HelperError:
             events = None
-        self.sync(full=True)
+        self.sync(full=True, first=True)
         self.emit_title(self.info)
         self.emit_state(force=True)
         self.write({"e": "caughtUp", "offset": self.n})

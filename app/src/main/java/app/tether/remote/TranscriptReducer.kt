@@ -169,8 +169,16 @@ class TranscriptReducer(
     }
 
     /** The key the user message [uuid] (reading [text]) has here, or takes over by landing from a just-sent one. */
-    private fun keyOfUser(uuid: String, text: String, taken: (String) -> Boolean): String? =
-        userKeys[uuid] ?: optimistic.firstOrNull { !taken(it) && (find(it)?.item as? ChatItem.User)?.text?.trim() == text.trim() }
+    private fun keyOfUser(uuid: String, text: String, taken: (String) -> Boolean): String? {
+        userKeys[uuid]?.let { return it }
+        val waiting = optimistic.filterNot(taken)
+        fun typed(key: String) = (find(key)?.item as? ChatItem.User)?.text?.trim().orEmpty()
+        val norm = text.trim()
+        // The transcript's text can differ from what was typed: opencode's has the attached files' paths after it.
+        return waiting.firstOrNull { typed(it) == norm }
+            ?: waiting.firstOrNull { typed(it).isNotEmpty() && norm.startsWith(typed(it)) }
+            ?: waiting.firstOrNull()
+    }
 
     /** Hides the message with transcript uuid [uuid] and everything after it: an edit of it is on its way. */
     fun beginRewind(uuid: String) {

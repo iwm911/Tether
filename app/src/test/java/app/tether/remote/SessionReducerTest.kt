@@ -494,6 +494,20 @@ class SessionReducerTest {
     }
 
     @Test
+    fun aPhotoMessageThatLandsDuringARebuildIsNotShownTwice() {
+        val r = reducer()
+        r.feed(listOf(user("u1", "hi").at(1), FollowEvent.CaughtUp(1)))
+        val first = r.addOptimisticUser("first", 0, queued = true)
+        val photo = r.addOptimisticUser("look at this", 1, queued = true)
+        r.beginFollow()
+        r.accept(user("u1", "hi").at(1))
+        r.accept(user("u2", "look at this\\n/tmp/photo.png").at(2)) // opencode adds the file's path
+        r.accept(FollowEvent.CaughtUp(2))
+        assertEquals(listOf("u:u1", photo, first), r.snapshot().items.map { it.key })
+        assertEquals(1, r.snapshot().queuedCount)
+    }
+
+    @Test
     fun aNewFollowDropsTheLastVisitsDraftAndSpinner() {
         // Reopened from the cache after the turn ended while nobody watched: the helper's new follow only sends
         // what is on screen now (nothing), so the old draft and spinner must not survive.
