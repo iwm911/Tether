@@ -221,6 +221,9 @@ internal fun ChatList(
     showThinking: Boolean = true,
     compactTools: Boolean = true,
     loading: Boolean = false,
+    /** The session is running a turn right now: a reader at the live end stays there to watch it, rather than
+     *  being held at a saved position with the reply streaming unseen below the fold. */
+    working: Boolean = false,
     error: String? = null,
     errorTitle: String = "Couldn't load this conversation",
     onRetry: (() -> Unit)? = null,
@@ -235,6 +238,7 @@ internal fun ChatList(
     val haptics = rememberHaptics()
     val dragged by listState.interactionSource.collectIsDraggedAsState()
     var follow by rememberSaveable { mutableStateOf(true) }
+    val isWorking by rememberUpdatedState(working)
     // Holding the user's place: don't re-arm following just because the list sits at the end. Set when
     // they leave (pause), reopen at a saved place, or a reply fills the screen; released by their own scroll or the pill.
     var hold by rememberSaveable { mutableStateOf(false) }
@@ -281,7 +285,9 @@ internal fun ChatList(
         val chrono = items.indexOfLast { it.isAt(a.key) }
         if (chrono < 0) return@LaunchedEffect
         val seen = items.indexOfLast { it.isAt(a.newestKey) }
-        if (a.following && seen == items.lastIndex) return@LaunchedEffect // nothing new: the live end is where they were
+        // A reader at the live end stays there — when nothing new arrived, or a turn is streaming right now (its
+        // reply would otherwise land unseen below the fold). Someone who had scrolled up keeps their place either way.
+        if (a.following && (working || seen == items.lastIndex)) return@LaunchedEffect
         follow = false
         hold = true
         countAtUnfollow = if (seen >= 0) seen + 1 else items.size
@@ -295,7 +301,9 @@ internal fun ChatList(
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> {
                     save()
-                    if (follow) {
+                    // Leaving mid-read holds the place so new output lands below the fold. But a reader following a
+                    // live turn keeps following, so on return the reply is still streaming in view, not stuck below it.
+                    if (follow && !isWorking) {
                         pausedAt[0] = capture()
                         follow = false
                         hold = true

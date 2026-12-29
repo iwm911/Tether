@@ -351,6 +351,7 @@ fun SessionChatScreen(
                                     showThinking = state.showThinking,
                                     compactTools = state.compactTools,
                                     loading = conv.loadingHistory,
+                                    working = conv.status == RunStatus.WORKING,
                                     footer = if (showFooter) {
                                         { SessionStatusFooter(live?.status, conv.workingSince, ref.sessionId.hashCode(), waiting = waiting && live?.status == null) }
                                     } else null,
