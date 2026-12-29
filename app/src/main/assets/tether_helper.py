@@ -7727,8 +7727,19 @@ def oc_lines(msg, sid, cwd):
                 "id": mid, "role": "assistant", "model": None,
                 "content": [{"type": "text", "text": "opencode: the turn failed" + (": " + text if text else ".")}]}))
     elif typ == "compaction":
-        if (msg.get("status") or "completed") == "completed":
-            out.append(dict(base, type="system", uuid=mid, subtype="compact_boundary"))
+        status = msg.get("status") or "completed"
+        if msg.get("reason") == "manual":  # someone asked for it, here or in opencode: opencode keeps no message of it
+            out.append(dict(base, type="user", uuid=mid + ":command", message={
+                "role": "user", "content": "<command-name>/compact</command-name>"}))
+        if status == "completed":
+            summary = msg.get("summary") if isinstance(msg.get("summary"), str) else ""
+            out.append(dict(base, type="system", uuid=mid, subtype="compact_boundary",
+                            summary=re.sub(r"^\s*<template>|</template>\s*$", "", summary).strip()))
+        elif status == "failed":
+            err = msg.get("error")
+            why = err.get("message") if isinstance(err, dict) else err
+            out.append(dict(base, type="system", uuid=mid, subtype="compact_failed",
+                            message=why if isinstance(why, str) else ""))
     elif typ == "shell":
         cmd = msg.get("command")
         if not isinstance(cmd, str) and isinstance(msg.get("input"), dict):
@@ -7820,10 +7831,13 @@ def oc_event_session(ev):
     return None
 
 
+OC_COMPACTING = "Compacting…"
+
+
 class OcFollower(object):
     """`follow ses_…`: every message as transcript lines, caughtUp, then live lines, drafts, status and state from
-    opencode's event stream. Offsets count lines; a resumed follow sends everything again (the app skips uuids it
-    has), so a message that was still being written never leaves a gap."""
+    opencode's event stream. Offsets count lines; a resumed follow sends everything again from 1 (the app rebuilds the
+    conversation and swaps it in at caughtUp), so a message that was still being written never leaves a gap."""
 
     def __init__(self, sid, from_offset=0):
         self.sid = sid
@@ -7900,16 +7914,22 @@ class OcFollower(object):
             self.retrying = False
             self.set_status("Working…" if self.sid in oc_active() else None)
 
-    def sync(self, full=False):
+    def sync(self, full=False, first=False):
         try:
             msgs = oc_messages(self.sid) if full else oc_messages(self.sid, newest=40)
             if not full and len(msgs) >= 40 and \
                     any(l.get("uuid") not in self.seen for l in oc_lines(msgs[0], self.sid, self.cwd)):
                 msgs = oc_messages(self.sid)  # more is new than the newest 40: read them all
         except OcUnavailable:
+            if first:
+                raise  # no history, no caughtUp: the app tries again
             return
         self.emit_lines(msgs)
         self.show_retry(msgs)
+        last = msgs[-1] if msgs and isinstance(msgs[-1], dict) else {}
+        if last.get("type") == "compaction" and last.get("status") == "running" and \
+                self.status != OC_COMPACTING and self.sid in oc_active():
+            self.set_status(OC_COMPACTING)  # already under way when the follow began
 
     def set_status(self, verb):
         if verb != self.status:
@@ -7933,7 +7953,10 @@ class OcFollower(object):
             return
         if typ in ("session.tool.input.started", "session.tool.called"):
             self.set_status("Running a tool…")
-        if typ == "session.execution.started":
+        if typ == "session.compaction.started":
+            self.set_status(OC_COMPACTING)
+        if typ == "session.execution.started" or \
+                (typ in ("session.compaction.ended", "session.compaction.failed") and self.status == OC_COMPACTING):
             self.set_status("Working…")
         if typ in ("session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"):
             self.set_status(None)
@@ -7945,7 +7968,8 @@ class OcFollower(object):
             self.draft_key = None
         if typ in ("session.text.ended", "session.reasoning.ended", "session.tool.called", "session.tool.success",
                    "session.tool.failed", "session.step.ended", "session.inbox.delivered", "session.shell.ended",
-                   "session.compaction.ended", "session.execution.succeeded", "session.execution.failed",
+                   "session.compaction.started", "session.compaction.ended", "session.compaction.failed",
+                   "session.execution.succeeded", "session.execution.failed",
                    "session.execution.interrupted", "session.synthetic", "session.retry.scheduled",
                    "session.step.failed"):
             self.sync_due = now  # read the messages back now
@@ -7968,7 +7992,7 @@ class OcFollower(object):
             events = OcEvents()  # before the history: nothing that happens meanwhile is missed
         except HelperError:
             events = None
-        self.sync(full=True)
+        self.sync(full=True, first=True)
         self.emit_title(self.info)
         self.emit_state(force=True)
         self.write({"e": "caughtUp", "offset": self.n})
@@ -8028,6 +8052,11 @@ def oc_send_text(sid, text, images=None, cwd=None):
             if files:
                 body["files"] = files
             oc_call("POST", "/api/session/%s/command" % sid, body=body, timeout=30)
+            return
+        if m.group(1) == "compact":  # built into opencode's terminal, not one of its commands
+            if (m.group(2) or "").strip():
+                raise HelperError("opencode's /compact takes no instructions. Send /compact on its own.")
+            oc_call("POST", "/api/session/%s/compact" % sid, body={}, timeout=30)
             return
     body = {"text": text}
     if files:
@@ -8181,8 +8210,12 @@ def oc_models():
 
 def oc_commands(cwd):
     data = oc_call("GET", "/api/command", {"location": {"directory": cwd}} if cwd else None) or []
-    return [{"name": c["name"], "description": c.get("description") or "", "argumentHint": None}
-            for c in data if isinstance(c, dict) and c.get("name")]
+    out = [{"name": c["name"], "description": c.get("description") or "", "argumentHint": None}
+           for c in data if isinstance(c, dict) and c.get("name")]
+    if not any(c["name"] == "compact" for c in out):
+        out.insert(0, {"name": "compact", "description": "Free up context by summarizing the conversation so far",
+                       "argumentHint": None})
+    return out
 
 
 def oc_unsupported(what):

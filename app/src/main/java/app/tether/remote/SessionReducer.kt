@@ -52,7 +52,9 @@ class SessionReducer(
     val agentId: String? = null,
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
-    private var transcript = TranscriptReducer(clock)
+    private var transcript = TranscriptReducer(clock = clock)
+    /** The conversation being built anew after the helper started over; replaces [transcript] at caughtUp. */
+    private var rebuild: TranscriptReducer? = null
     private val seenUuids = HashSet<String>()
 
     private var session: Session? = null
@@ -144,6 +146,11 @@ class SessionReducer(
                 // started over (history from 0), so it wins either way.
                 offset = event.offset
                 followFrom = -1L
+                rebuild?.let {
+                    it.finishRebuild()
+                    transcript = it
+                    rebuild = null
+                }
                 if (!caughtUp) caughtUp = true
                 version++
             }
@@ -220,8 +227,8 @@ class SessionReducer(
     private fun onLine(e: FollowEvent.Line) {
         e.offset?.let { off ->
             // A resumed follow's first line ends past where it resumed; one that ends at or before it means the
-            // helper started over (the transcript was replaced): drop what was built from the old file.
-            if (followFrom > 0 && off <= followFrom) resetTranscript()
+            // helper started over (the transcript was replaced, or opencode's, always sent whole): build it anew.
+            if (followFrom > 0 && off <= followFrom) startRebuild()
             followFrom = -1L
             offset = off
         }
@@ -240,7 +247,8 @@ class SessionReducer(
         } else if (!sidechain && (type == "user" || type == "assistant") && hasToolBlock(o)) {
             lastFinalNorm = null // a tool call / result since the text landed: the next draft is a new message
         }
-        if (transcript.acceptTranscript(line)) version++
+        val building = rebuild
+        if (building != null) building.acceptTranscript(line) else if (transcript.acceptTranscript(line)) version++
         if (type == "assistant" && !sidechain && o.str("parent_tool_use_id") == null) {
             val text = assistantText(o)
             if (text != null) {
@@ -253,11 +261,11 @@ class SessionReducer(
         }
     }
 
-    private fun resetTranscript() {
-        transcript = TranscriptReducer(clock)
+    /** The conversation comes again from its start: what is on screen stays until the new one is whole (caughtUp). */
+    private fun startRebuild() {
+        rebuild = TranscriptReducer(transcript, clock)
         seenUuids.clear()
         lastFinalNorm = null
-        version++
     }
 
     private fun onDraft(text: String) {

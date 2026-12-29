@@ -342,7 +342,13 @@ sealed interface ChatItem {
         val errorText: String? = null,
     ) : ChatItem
 
-    data class Notice(override val key: String, val text: String, val kind: NoticeKind) : ChatItem
+    data class Notice(
+        override val key: String,
+        val text: String,
+        val kind: NoticeKind,
+        /** Markdown behind the notice (a compaction's summary), opened with a tap. */
+        val detail: String? = null,
+    ) : ChatItem
 
     /**
      * A message between Claude Code sessions (one-session model): [incoming] = a

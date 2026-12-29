@@ -434,6 +434,79 @@ class SessionReducerTest {
         assertEquals(300L, r.offset)
     }
 
+    /** opencode's follow always sends the whole conversation again, numbering its lines from 1. */
+    @Test
+    fun aConversationSentAgainStaysOnScreenUntilItIsWholeAndKeepsItsRows() {
+        val r = reducer()
+        val sent = r.addOptimisticUser("from the phone", 0, queued = false)
+        val history = listOf(user("u1", "from the phone").at(1), assistant("a1", "one").at(2), assistant("a2", "two").at(3))
+        r.feed(history)
+        r.accept(FollowEvent.CaughtUp(3))
+        val before = r.snapshot().items
+        assertEquals(sent, before.first().key)
+
+        assertEquals(3L, r.beginFollow())
+        r.accept(history[0])
+        assertEquals(before, r.snapshot().items)
+        r.accept(history[1])
+        // The link drops halfway: the next try starts over once more.
+        r.beginFollow()
+        for (l in history) {
+            r.accept(l)
+            assertEquals(before, r.snapshot().items)
+        }
+        r.accept(user("u2", "new").at(4))
+        assertEquals(before, r.snapshot().items)
+        r.accept(FollowEvent.CaughtUp(4))
+        val after = r.snapshot().items
+        assertEquals(before.map { it.key }, after.take(3).map { it.key }) // the rows the list is anchored to
+        assertEquals(4, after.size)
+        assertEquals(4L, r.offset)
+    }
+
+    @Test
+    fun aRebuildContinuesWhenTheNextFollowResumesInsideIt() {
+        val r = reducer()
+        r.feed(listOf(user("u1", "old").at(400), FollowEvent.CaughtUp(400)))
+        r.beginFollow()
+        r.accept(user("n1", "first").at(100))
+        assertEquals(100L, r.beginFollow())
+        r.accept(user("n2", "second").at(200)) // past where it resumed: not another restart
+        assertEquals(listOf("old"), r.snapshot().items.map { (it as ChatItem.User).text })
+        r.accept(FollowEvent.CaughtUp(200))
+        assertEquals(listOf("first", "second"), r.snapshot().items.map { (it as ChatItem.User).text })
+    }
+
+    @Test
+    fun messagesSentAroundARebuildAreNeitherLostNorDoubled() {
+        val r = reducer()
+        r.feed(listOf(user("u1", "again").at(1), FollowEvent.CaughtUp(1)))
+        val landed = r.addOptimisticUser("again", 0, queued = false) // same text as an old message
+        r.beginFollow()
+        r.accept(user("u1", "again").at(1))
+        val waiting = r.addOptimisticUser("still sending", 0, queued = false)
+        r.accept(user("u2", "again").at(2))
+        r.accept(FollowEvent.CaughtUp(2))
+        assertEquals(listOf("u:u1", landed, waiting), r.snapshot().items.map { it.key })
+        r.accept(user("u3", "still sending").at(3))
+        assertEquals(listOf("u:u1", landed, waiting), r.snapshot().items.map { it.key })
+        assertTrue(r.addOptimisticUser("next", 0, queued = false) !in listOf(landed, waiting))
+    }
+
+    @Test
+    fun aPhotoMessageThatLandsDuringARebuildIsNotShownTwice() {
+        val r = reducer()
+        r.feed(listOf(user("u1", "hi").at(1), FollowEvent.CaughtUp(1)))
+        val first = r.addOptimisticUser("first", 0, queued = true)
+        val photo = r.addOptimisticUser("look at this", 1, queued = true)
+        r.beginFollow()
+        r.accept(user("u1", "hi").at(1))
+        r.accept(user("u2", "look at this\\n/tmp/photo.png").at(2)) // opencode adds the file's path
+        r.accept(FollowEvent.CaughtUp(2))
+        assertEquals(listOf("u:u1", photo, first), r.snapshot().items.map { it.key })
+        assertEquals(1, r.snapshot().queuedCount)
+    }
+
     @Test
     fun aNewFollowDropsTheLastVisitsDraftAndSpinner() {
         // Reopened from the cache after the turn ended while nobody watched: the helper's new follow only sends

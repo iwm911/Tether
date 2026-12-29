@@ -385,24 +385,31 @@ private fun CommandOutput(key: String, output: String) {
             Spacer(Modifier.width(4.dp))
             Icon(Icons.Rounded.ExpandMore, contentDescription = null, tint = c.faint.copy(alpha = 0.7f), modifier = Modifier.size(14.dp).rotate(rotation))
         }
-        AnimatedVisibility(
-            visible = expanded,
-            enter = expandVertically(tween(Motion.Medium, easing = Motion.Emphasized)) + fadeIn(tween(Motion.Medium)),
-            exit = shrinkVertically(tween(Motion.Short)) + fadeOut(tween(Motion.Short)),
+        FoldedMarkdown(expanded, output)
+    }
+}
+
+/** What a tap on the row above opens: Markdown behind a clay rule. */
+@Composable
+private fun FoldedMarkdown(expanded: Boolean, text: String) {
+    val c = TetherTheme.colors
+    AnimatedVisibility(
+        visible = expanded,
+        enter = expandVertically(tween(Motion.Medium, easing = Motion.Emphasized)) + fadeIn(tween(Motion.Medium)),
+        exit = shrinkVertically(tween(Motion.Short)) + fadeOut(tween(Motion.Short)),
+    ) {
+        val rule = c.clay.copy(alpha = 0.4f)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 8.dp, top = 2.dp, bottom = 6.dp)
+                .drawBehind {
+                    val w = 2.dp.toPx()
+                    drawRoundRect(rule, size = Size(w, size.height), cornerRadius = CornerRadius(w / 2, w / 2))
+                }
+                .padding(start = 14.dp)
         ) {
-            val rule = c.clay.copy(alpha = 0.4f)
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 8.dp, top = 2.dp, bottom = 6.dp)
-                    .drawBehind {
-                        val w = 2.dp.toPx()
-                        drawRoundRect(rule, size = Size(w, size.height), cornerRadius = CornerRadius(w / 2, w / 2))
-                    }
-                    .padding(start = 14.dp)
-            ) {
-                MarkdownContent(output, tone = MdTone.COMPACT)
-            }
+            MarkdownContent(text, tone = MdTone.COMPACT)
         }
     }
 }
@@ -557,15 +564,26 @@ private fun NoticeView(item: ChatItem.Notice, modifier: Modifier) {
         NoticeKind.COMPACTED -> NoticeLook(Icons.Rounded.Compress, c.faint)
         NoticeKind.SESSION_START -> NoticeLook(Icons.Rounded.PlayCircle, c.faint)
     }
-    Row(
-        modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp)
-            .semantics(mergeDescendants = true) {},
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Row(Modifier.widthIn(max = 320.dp), verticalAlignment = Alignment.CenterVertically) {
+    val detail = item.detail
+    val haptics = rememberHaptics()
+    var expanded by rememberSaveable(item.key) { mutableStateOf(false) }
+    val rotation by animateFloatAsState(if (expanded) 180f else 0f, Motion.gentle(), label = "noticeChevron")
+    Column(modifier.fillMaxWidth().padding(vertical = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(
+            Modifier
+                .widthIn(max = 320.dp)
+                .then(
+                    if (detail == null) Modifier else Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.Button, onClickLabel = if (expanded) "Hide summary" else "Show summary") {
+                            haptics.tick(); expanded = !expanded
+                        }
+                        .heightIn(min = 30.dp)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+                .semantics(mergeDescendants = true) {},
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Icon(look.icon, contentDescription = null, tint = look.color.copy(alpha = 0.8f), modifier = Modifier.size(13.dp))
             Spacer(Modifier.width(6.dp))
             Text(
@@ -575,6 +593,11 @@ private fun NoticeView(item: ChatItem.Notice, modifier: Modifier) {
                 textAlign = TextAlign.Center,
                 maxLines = 2,
             )
+            if (detail != null) {
+                Spacer(Modifier.width(4.dp))
+                Icon(Icons.Rounded.ExpandMore, contentDescription = null, tint = c.faint.copy(alpha = 0.7f), modifier = Modifier.size(14.dp).rotate(rotation))
+            }
         }
+        if (detail != null) FoldedMarkdown(expanded, detail)
     }
 }
