@@ -47,7 +47,11 @@ import kotlinx.serialization.json.JsonPrimitive
  * Cost: O(1) amortised per line — every item lives in an index map; unchanged subagent child lists
  * are cached.
  */
-class TranscriptReducer(private val clock: () -> Long = { System.currentTimeMillis() }) {
+class TranscriptReducer(
+    /** The same conversation as built before, when this one rebuilds it: rows sent from the phone keep their keys. */
+    private var previous: TranscriptReducer? = null,
+    private val clock: () -> Long = { System.currentTimeMillis() },
+) {
 
     private class Slot(var item: ChatItem)
 
@@ -69,6 +73,8 @@ class TranscriptReducer(private val clock: () -> Long = { System.currentTimeMill
     private val seenUuids = HashSet<String>()
     private val finalOrdinal = HashMap<String, Int>()
     private val optimistic = ArrayList<String>()
+    /** Transcript uuid of a user message → its row's key. */
+    private val userKeys = HashMap<String, String>()
     /** A message the phone is editing (rewinding to): it and everything after it are hidden until the helper's
      *  tether-rewind line cuts them for good, or the edit fails. */
     private var pendingCut: String? = null
@@ -147,6 +153,24 @@ class TranscriptReducer(private val clock: () -> Long = { System.currentTimeMill
         version++
         return key
     }
+
+    /** The rebuild is whole: takes over what only the [previous] one knew (messages still being sent, an edit under way). */
+    fun finishRebuild() {
+        val old = previous ?: return
+        previous = null
+        for (key in old.optimistic) {
+            if (find(key) != null) continue // landed meanwhile
+            append(root, old.find(key)?.item ?: continue)
+            optimistic.add(key)
+        }
+        pendingCut = old.pendingCut
+        localSeq = old.localSeq
+        version++
+    }
+
+    /** The key the user message [uuid] (reading [text]) has here, or takes over by landing from a just-sent one. */
+    private fun keyOfUser(uuid: String, text: String, taken: (String) -> Boolean): String? =
+        userKeys[uuid] ?: optimistic.firstOrNull { !taken(it) && (find(it)?.item as? ChatItem.User)?.text?.trim() == text.trim() }
 
     /** Hides the message with transcript uuid [uuid] and everything after it: an edit of it is on its way. */
     fun beginRewind(uuid: String) {
@@ -352,7 +376,11 @@ class TranscriptReducer(private val clock: () -> Long = { System.currentTimeMill
         }
         if (o.bool("isSynthetic") == true) return
         val reconciled = takeOptimistic(display)
-        val key = reconciled ?: (o.str("uuid")?.let { "u:$it" } ?: "u:#${userSeq++}")
+        val uuid = o.str("uuid")
+        val key = reconciled
+            ?: uuid?.let { u -> previous?.keyOfUser(u, display) { find(it) != null } ?: "u:$u" }
+            ?: "u:#${userSeq++}"
+        if (uuid != null) userKeys[uuid] = key
         if (reconciled != null) remove(reconciled)
         append(root, ChatItem.User(key = key, text = display, imageCount = images, timestamp = ts ?: clock(), queued = false,
             uuid = o.str("uuid"), command = isCommand))
@@ -490,7 +518,12 @@ class TranscriptReducer(private val clock: () -> Long = { System.currentTimeMill
                 }
             }
             "compact_boundary" -> {
-                addNotice("Conversation compacted", NoticeKind.COMPACTED)
+                addNotice("Conversation compacted", NoticeKind.COMPACTED, detail = o.str("summary")?.takeIf { it.isNotBlank() })
+                version++
+            }
+            "compact_failed" -> {
+                val why = o.str("message")?.takeIf { it.isNotBlank() }
+                addNotice("Not compacted" + (why?.let { " · $it" } ?: ""), NoticeKind.WARNING)
                 version++
             }
             "permission_denied" -> {
@@ -646,10 +679,10 @@ class TranscriptReducer(private val clock: () -> Long = { System.currentTimeMill
         return out
     }
 
-    private fun addNotice(text: String, kind: NoticeKind) {
+    private fun addNotice(text: String, kind: NoticeKind, detail: String? = null) {
         val key = if (kind == NoticeKind.SESSION_START) "notice:session" else "notice:${noticeSeq++}"
         if (home.containsKey(key)) return
-        append(root, ChatItem.Notice(key = key, text = text, kind = kind))
+        append(root, ChatItem.Notice(key = key, text = text, kind = kind, detail = detail))
     }
 
     private fun takeOptimistic(text: String): String? {

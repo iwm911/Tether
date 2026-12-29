@@ -94,6 +94,18 @@ class TranscriptReducerTest {
     }
 
     @Test
+    fun aCompactionOffersItsSummaryAndAFailedOneSaysWhy() {
+        val r = TranscriptReducer()
+        r.acceptTranscript("""{"type":"system","subtype":"compact_boundary","uuid":"c1","summary":"## Objective"}""")
+        r.acceptTranscript("""{"type":"system","subtype":"compact_boundary","uuid":"c2"}""")
+        r.acceptTranscript("""{"type":"system","subtype":"compact_failed","uuid":"c3","message":"Nothing to compact yet"}""")
+        assertEquals(
+            listOf("Conversation compacted" to "## Objective", "Conversation compacted" to null, "Not compacted · Nothing to compact yet" to null),
+            r.snapshot().items.map { (it as ChatItem.Notice).text to it.detail },
+        )
+    }
+
+    @Test
     fun helperTruncationBecomesANotice() {
         val r = TranscriptReducer()
         r.acceptTranscript("""{"type":"tether-truncated","droppedLines":42}""")

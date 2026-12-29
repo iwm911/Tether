@@ -261,11 +261,11 @@ internal fun ChatList(
 
     // ── Reading position: reopen where the user stopped, not at the end ──
     fun capture(): ReadingAnchor? {
-        val newest = currentItems.lastOrNull()?.key ?: return null
+        val newest = currentItems.lastOrNull()?.placeKey ?: return null
         val row = listState.layoutInfo.visibleItemsInfo.firstOrNull { (it.key as? String)?.startsWith("__") == false } ?: return null
         val offset = if (row.index == listState.firstVisibleItemIndex) listState.firstVisibleItemScrollOffset else 0
         // The message's own key: its row's key is the draft's if it streamed, which no later visit knows.
-        val key = currentItems.firstOrNull { it.rowKey == row.key }?.key ?: return null
+        val key = currentItems.firstOrNull { it.rowKey == row.key }?.placeKey ?: return null
         return ReadingAnchor(key, offset, newest, following = follow && !listState.canScrollBackward)
     }
     fun save() {
@@ -277,9 +277,9 @@ internal fun ChatList(
         if (restored || loading || items.isEmpty()) return@LaunchedEffect
         restored = true
         val a = readingKey?.let(ReadingPositions::get) ?: return@LaunchedEffect
-        val chrono = items.indexOfLast { it.key == a.key }
+        val chrono = items.indexOfLast { it.isAt(a.key) }
         if (chrono < 0) return@LaunchedEffect
-        val seen = items.indexOfLast { it.key == a.newestKey }
+        val seen = items.indexOfLast { it.isAt(a.newestKey) }
         if (a.following && seen == items.lastIndex) return@LaunchedEffect // nothing new: the live end is where they were
         follow = false
         hold = true
@@ -338,7 +338,7 @@ internal fun ChatList(
             // Holding with the footer still peeking in: the same, the list's own anchor is the footer.
             val p = pausedAt[0] ?: if (hold && footer != null && listState.firstVisibleItemIndex == 0 && !listState.isScrollInProgress) capture() else null
             // A draft seen at the pause may have landed since: its row goes by its own key now.
-            val chrono = p?.let { a -> items.indexOfLast { it.key == a.key || it.rowKey == a.key } } ?: -1
+            val chrono = p?.let { a -> items.indexOfLast { it.isAt(a.key) } } ?: -1
             if (p != null && chrono >= 0) {
                 pausedAt[0] = null
                 listState.requestScrollToItem(leadRows + items.lastIndex - chrono, p.offset)
@@ -410,7 +410,7 @@ internal fun ChatList(
                             countAtUnfollow = itemCount
                         },
                         onKeptPlace = { px ->
-                            pausedAt[0]?.let { a -> if (a.key == item.key || a.key == item.rowKey) pausedAt[0] = a.copy(offset = (a.offset + px).coerceAtLeast(0)) }
+                            pausedAt[0]?.let { a -> if (item.isAt(a.key)) pausedAt[0] = a.copy(offset = (a.offset + px).coerceAtLeast(0)) }
                         },
                         modifier = m,
                     ) { ChatItemView(item, Modifier, showThinking = showThinking, compactTools = compactTools) }

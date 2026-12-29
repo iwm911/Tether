@@ -44,6 +44,9 @@ WRITING = {"id": "msg_a2", "time": {"created": 1796158308639}, "type": "assistan
            "content": [{"type": "text", "text": "It printed"}]}
 IDLE = {"id": "msg_i1", "time": {"created": 1796158309417}, "type": "idle", "outcome": "interrupted"}
 
+COMPACTION = {"id": "msg_c1", "time": {"created": 1796158310000}, "type": "compaction", "status": "completed",
+              "reason": "manual", "summary": "<template>\n## Objective\n- Say hi\n</template>"}
+
 PERMISSION = {"id": "per_1", "sessionID": SID, "action": "shell", "resources": ["echo hi"], "save": ["echo *"],
               "source": {"type": "tool", "messageID": "msg_a1", "id": "call-1"}}
 FORM = {"id": "frm_1", "sessionID": SID, "title": "Questions",
@@ -128,7 +131,7 @@ class FakeOpencode(object):
                         return self.answer({"data": fake.permissions})
                     if rest == ["form"]:
                         return self.answer({"data": fake.forms})
-                    if rest in (["prompt"], ["command"], ["interrupt"]) or rest[-1:] == ["reply"]:
+                    if rest in (["prompt"], ["command"], ["interrupt"], ["compact"]) or rest[-1:] == ["reply"]:
                         return self.answer({"data": {"ok": True}})
                 return self.answer({"message": "no route %s %s" % (method, path)}, 404)
 
@@ -412,6 +415,39 @@ class OpencodeTest(unittest.TestCase):
         self.assertEqual(kinds, ["status", "draft", "status", "line", "draftClear"])
         self.assertEqual(evs[-2]["line"]["uuid"], "msg_a2#0")
 
+    def test_a_compaction_shows_its_command_and_summary(self):
+        cmd, done = self.h.oc_lines(COMPACTION, SID, CWD)
+        self.assertEqual(cmd["message"]["content"], "<command-name>/compact</command-name>")
+        self.assertEqual((done["uuid"], done["subtype"], done["summary"]),
+                         ("msg_c1", "compact_boundary", "## Objective\n- Say hi"))
+        auto = self.h.oc_lines(dict(COMPACTION, reason="auto"), SID, CWD)  # nobody typed it
+        self.assertEqual([l["subtype"] for l in auto], ["compact_boundary"])
+
+    def test_a_failed_compaction_says_why(self):
+        failed = dict(COMPACTION, status="failed", error={"type": "compaction.unavailable",
+                                                          "message": "Nothing to compact yet"})
+        self.assertEqual([(l.get("subtype"), l.get("message")) for l in self.h.oc_lines(failed, SID, CWD)][1],
+                         ("compact_failed", "Nothing to compact yet"))
+        self.assertEqual(self.h.oc_lines(dict(failed, error=None), SID, CWD)[1]["message"], "")
+
+    def test_follow_a_compaction(self):
+        f = self.h.OcFollower(SID)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            f.sync(full=True)
+            self.fake.messages = [USER, TOOL_MSG, dict(COMPACTION, status="running", summary="")]
+            f.on_event({"type": "session.compaction.started", "data": {"sessionID": SID, "reason": "manual"}})
+            self.assertIsNotNone(f.sync_due)
+            f.sync()
+            self.fake.messages = [USER, TOOL_MSG, COMPACTION]
+            f.on_event({"type": "session.compaction.ended", "data": {"sessionID": SID, "reason": "manual"}})
+            f.sync()
+            f.on_event({"type": "session.execution.succeeded", "data": {"sessionID": SID}})
+        evs = [json.loads(l) for l in out.getvalue().splitlines()][6:]
+        self.assertEqual([(e["e"], e.get("verb") or (e.get("line") or {}).get("uuid")) for e in evs],
+                         [("status", "Compacting\u2026"), ("line", "msg_c1:command"),
+                          ("status", "Working\u2026"), ("line", "msg_c1"), ("status", None)])
+
     def test_event_session_id(self):
         self.assertEqual(self.h.oc_event_session({"data": {"sessionID": SID}}), SID)
         self.assertEqual(self.h.oc_event_session({"data": {"form": {"sessionID": SID}}}), SID)
@@ -431,6 +467,19 @@ class OpencodeTest(unittest.TestCase):
                          [{"name": "review", "text": "HEAD~1"}])
         self.run_main(["send", SID], {"text": "/nope"})
         self.assertEqual(self.fake.bodies("POST", "/api/session/%s/prompt" % SID), [{"text": "/nope"}])
+
+    def test_send_compact_compacts(self):
+        path = "/api/session/%s/" % SID
+        self.run_main(["send", SID], {"text": " /compact "})
+        self.assertEqual(self.fake.bodies("POST", path + "compact"), [{}])
+        with self.assertRaises(self.h.HelperError):  # opencode takes no instructions: don't drop them silently
+            self.run_main(["send", SID], {"text": "/compact keep the tests"})
+        self.assertEqual(self.fake.bodies("POST", path + "prompt"), [])
+        self.assertEqual(len(self.fake.bodies("POST", path + "compact")), 1)
+        self.fake.commands = [{"name": "compact", "description": "the project's own"}]
+        self.run_main(["send", SID], {"text": "/compact it"})
+        self.assertEqual(self.fake.bodies("POST", path + "command"), [{"name": "compact", "text": "it"}])
+        self.assertEqual([c["description"] for c in self.h.oc_commands(CWD)], ["the project's own"])
 
     def test_answer_maps_decisions(self):
         self.fake.active = {SID: {"type": "running"}}
@@ -484,7 +533,8 @@ class OpencodeTest(unittest.TestCase):
         self.assertEqual(out["source"], "opencode")
         self.assertEqual([m["value"] for m in out["models"]], ["opencode/big", "local/glm"])  # the default first
         out = self.run_main(["commands", "--backend", "opencode", "--cwd", "/work"])[0]
-        self.assertEqual(out["commands"], [{"name": "review", "description": "review changes", "argumentHint": None}])
+        self.assertEqual([c["name"] for c in out["commands"]], ["compact", "review"])
+        self.assertEqual(out["commands"][1], {"name": "review", "description": "review changes", "argumentHint": None})
         q = [c[2] for c in self.fake.calls if c[1] == "/api/command"][-1]
         self.assertEqual(q, "location[directory]=%2Fwork")
 

@@ -2,6 +2,7 @@ package app.tether.ui.chat
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.tether.core.ChatItem
 
 /**
  * Where the user was in a conversation when they last looked at it.
@@ -12,6 +13,12 @@ import android.content.SharedPreferences
  * seen. [following] says they were reading at the live end.
  */
 internal data class ReadingAnchor(val key: String, val offset: Int, val newestKey: String, val following: Boolean)
+
+/** The key a later visit knows this row by: a message sent from the phone has a key of its own only while cached. */
+internal val ChatItem.placeKey: String get() = (this as? ChatItem.User)?.uuid?.let { "u:$it" } ?: key
+
+/** Whether an anchor's [key] means this row. */
+internal fun ChatItem.isAt(key: String): Boolean = this.key == key || rowKey == key || placeKey == key
 
 /**
  * Reading positions, one per conversation, outliving the screen: leave a session while Claude keeps
