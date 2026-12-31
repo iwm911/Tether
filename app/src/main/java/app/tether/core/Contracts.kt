@@ -150,7 +150,8 @@ interface SshManager {
 interface ClaudeRemote {
     suspend fun probe(connectionId: String): ProbeResult
     suspend fun listProjects(connectionId: String): List<ProjectSummary>
-    suspend fun listDir(connectionId: String, path: String?): DirListing
+    /** The folder [path] (null: home). Hidden entries are left out unless [all]. */
+    suspend fun listDir(connectionId: String, path: String?, all: Boolean = false): DirListing
     /** Slash commands Claude Code offers in [cwd] (built-ins, custom commands, skills, plugins, MCP prompts). */
     suspend fun listCommands(connectionId: String, cwd: String): List<SlashCommand> = emptyList()
 

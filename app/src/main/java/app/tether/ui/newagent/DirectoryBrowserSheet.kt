@@ -1,5 +1,6 @@
 package app.tether.ui.newagent
 
+import android.text.format.Formatter
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -51,10 +52,12 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -102,7 +105,10 @@ private fun crumbsFor(path: String, home: String?): List<Crumb> {
 
 /**
  * Remote folder picker over `ClaudeRemote.listDir`: breadcrumb, folders first, git repos badged,
- * up / home, quick filter for long directories, and a sticky "Use this folder".
+ * up / home, quick filter for long directories, and a sticky "Use this folder" ([onPick]).
+ *
+ * With [onOpenFile] it browses files instead: hidden entries are listed too, files are tappable and show
+ * their size. The sheet stays open under whatever shows the file.
  */
 @Composable
 fun DirectoryBrowserSheet(
@@ -110,14 +116,16 @@ fun DirectoryBrowserSheet(
     machineName: String,
     startPath: String?,
     onDismiss: () -> Unit,
-    onPick: (String) -> Unit,
+    title: String = "Choose a folder",
+    onOpenFile: ((String) -> Unit)? = null,
+    onPick: ((String) -> Unit)? = null,
 ) {
     val remote = LocalAppContainer.current.remote
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val haptics = rememberHaptics()
 
-    var path by remember { mutableStateOf(startPath) }
+    var path by rememberSaveable { mutableStateOf(startPath) }
     var reload by remember { mutableIntStateOf(0) }
     var listing by remember { mutableStateOf<Loadable<DirListing>>(Loadable.Loading) }
     var lastGood by remember { mutableStateOf<DirListing?>(null) }
@@ -128,7 +136,7 @@ fun DirectoryBrowserSheet(
         listing = Loadable.Loading
         filter = ""
         val requested = path
-        listing = attempt { remote.listDir(connectionId, requested) }.fold(
+        listing = attempt { remote.listDir(connectionId, requested, all = onOpenFile != null) }.fold(
             onSuccess = { l ->
                 if (requested == null) home = l.path
                 lastGood = l
@@ -152,7 +160,7 @@ fun DirectoryBrowserSheet(
             // Title row
             Row(Modifier.fillMaxWidth().padding(start = Space.gutter, end = Space.sm), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Choose a folder", style = MaterialTheme.typography.headlineSmall)
+                    Text(title, style = MaterialTheme.typography.headlineSmall)
                     Text("on $machineName", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 IconButton(onClick = { haptics.tick(); path = null }) {
@@ -221,6 +229,7 @@ fun DirectoryBrowserSheet(
                             listing = l.value,
                             filter = filter,
                             onOpen = { e -> haptics.tick(); path = e.path },
+                            onOpenFile = onOpenFile?.let { open -> { e -> haptics.tick(); open(e.path) } },
                         )
                     }
                 }
@@ -239,7 +248,7 @@ fun DirectoryBrowserSheet(
                     enabled = parent != null,
                     icon = Icons.Rounded.ArrowUpward,
                 )
-                PrimaryButton(
+                if (onPick != null) PrimaryButton(
                     if (ready != null) "Use ${projectName(ready.path).let { if (it.length > 18) "this folder" else "“$it”" }}" else "Use this folder",
                     onClick = {
                         val chosen = ready?.path ?: return@PrimaryButton
@@ -256,7 +265,7 @@ fun DirectoryBrowserSheet(
 }
 
 @Composable
-private fun DirEntries(listing: DirListing, filter: String, onOpen: (DirEntry) -> Unit) {
+private fun DirEntries(listing: DirListing, filter: String, onOpen: (DirEntry) -> Unit, onOpenFile: ((DirEntry) -> Unit)?) {
     val entries = remember(listing, filter) {
         val q = filter.trim()
         listing.entries
@@ -264,6 +273,7 @@ private fun DirEntries(listing: DirListing, filter: String, onOpen: (DirEntry) -
             .sortedWith(compareBy<DirEntry> { !it.isDir }.thenBy { it.name.lowercase() })
     }
     val listState = rememberLazyListState()
+    val context = LocalContext.current
     if (entries.isEmpty()) {
         Column(Modifier.fillMaxSize().padding(Space.xxl), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             IconTile(Icons.Rounded.FolderOpen, TetherTheme.colors.faint, size = 48.dp)
@@ -305,17 +315,41 @@ private fun DirEntries(listing: DirListing, filter: String, onOpen: (DirEntry) -
                     Icon(Icons.Rounded.ChevronRight, null, tint = TetherTheme.colors.faint, modifier = Modifier.size(20.dp))
                 }
             } else {
+                val open = onOpenFile?.takeIf { !e.isSpecial }
                 Row(
-                    Modifier.animateItem().fillMaxWidth().padding(horizontal = Space.gutter, vertical = 7.dp),
+                    Modifier
+                        .animateItem()
+                        .fillMaxWidth()
+                        .then(if (open != null) Modifier.heightIn(min = 52.dp).clickable(onClickLabel = "Open ${e.name}") { open(e) } else Modifier)
+                        .padding(horizontal = Space.gutter, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
                         Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, null, tint = TetherTheme.colors.faint, modifier = Modifier.size(18.dp))
                     }
                     Spacer(Modifier.width(14.dp))
-                    Text(e.name, style = TetherTheme.type.mono, color = TetherTheme.colors.faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        e.name,
+                        style = TetherTheme.type.mono,
+                        color = if (open != null) MaterialTheme.colorScheme.onSurface else TetherTheme.colors.faint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (open != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(Formatter.formatShortFileSize(context, e.size), style = MaterialTheme.typography.labelSmall, color = TetherTheme.colors.faint)
+                    }
                 }
             }
+        }
+        if (listing.total > listing.entries.size) item(key = "cut") {
+            Text(
+                "Showing the first ${listing.entries.size} of ${listing.total}",
+                style = MaterialTheme.typography.bodySmall,
+                color = TetherTheme.colors.faint,
+                modifier = Modifier.padding(horizontal = Space.gutter, vertical = Space.md),
+            )
         }
     }
 }

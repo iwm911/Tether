@@ -6,7 +6,7 @@ package app.tether.ui.chat.render
  * Pure Kotlin so it is unit-testable; the screen reads the file over SFTP ([RemoteFiles]).
  */
 
-enum class PreviewKind { IMAGE, MARKDOWN }
+enum class PreviewKind { IMAGE, MARKDOWN, TEXT }
 
 object FilePreview {
     /** Link target the renderer uses for a previewable file: the chat's link handler opens it in the app. */
@@ -15,6 +15,7 @@ object FilePreview {
     /** Biggest file the app reads: an image is downscaled after reading, Markdown is shown as is. */
     const val MAX_IMAGE_BYTES = 25L * 1024 * 1024
     const val MAX_MARKDOWN_BYTES = 2L * 1024 * 1024
+    const val MAX_TEXT_BYTES = 2L * 1024 * 1024
 
     private val IMAGE_EXT = setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
     private val MARKDOWN_EXT = setOf("md", "markdown", "mdown", "mkd")
@@ -46,6 +47,9 @@ object FilePreview {
             else -> null
         }
     }
+
+    /** How the viewer shows [path], a file picked in the file browser: anything not [kind] is tried as text. */
+    fun viewKind(path: String): PreviewKind = kind(path) ?: PreviewKind.TEXT
 
     /**
      * Inline code that names a previewable file (`` `out/chart.png` ``): one token, no spaces, an image or

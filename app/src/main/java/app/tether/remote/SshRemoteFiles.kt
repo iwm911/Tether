@@ -20,7 +20,11 @@ class SshRemoteFiles(private val ssh: SshManager, private val connectionId: Stri
             if (!fresh && dest.isFile) return@withLock dest
             dir.mkdirs()
             try {
-                ssh.download(connectionId, path, dest) { _, total -> if (total > maxBytes) throw FileTooBig(total, maxBytes) }
+                ssh.download(connectionId, path, dest) { done, total ->
+                    // A growing file (a log) can pass the size it had when it was opened.
+                    val size = maxOf(done, total)
+                    if (size > maxBytes) throw FileTooBig(size, maxBytes)
+                }
             } catch (e: Throwable) {
                 File(dir, "$name.part").delete()
                 throw e

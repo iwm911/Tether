@@ -10,6 +10,7 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,8 +24,12 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrokenImage
@@ -60,8 +65,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -175,6 +184,7 @@ private sealed interface Loaded {
     data class Failed(val message: String) : Loaded
     class Picture(val bitmap: ImageBitmap) : Loaded
     data class Markdown(val text: String) : Loaded
+    class PlainText(val text: String, val rows: List<TextRow>) : Loaded
 }
 
 @Composable
@@ -191,6 +201,14 @@ private fun rememberRemoteFile(files: RemoteFiles, path: String, kind: PreviewKi
                     PreviewKind.MARKDOWN -> {
                         val f = files.fetch(path, FilePreview.MAX_MARKDOWN_BYTES, fresh = true)
                         Loaded.Markdown(f.readText())
+                    }
+                    PreviewKind.TEXT -> {
+                        val f = files.fetch(path, FilePreview.MAX_TEXT_BYTES, fresh = true)
+                        // Any file can be opened here (a .env, a key): don't leave a copy on the phone.
+                        val bytes = try { f.readBytes() } finally { f.delete() }
+                        val text = FileText.decode(bytes)
+                        if (text == null) Loaded.Failed("It's not a text file")
+                        else Loaded.PlainText(text, FileText.rows(text, SyntaxHighlighter.languageForPath(path)))
                     }
                 }
             }
@@ -256,7 +274,7 @@ internal fun InlineRemoteImage(path: String, caption: String?, modifier: Modifie
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                is Loaded.Markdown -> Unit
+                is Loaded.Markdown, is Loaded.PlainText -> Unit
             }
         }
         val label = caption ?: FilePreview.name(resolved)
@@ -266,15 +284,16 @@ internal fun InlineRemoteImage(path: String, caption: String?, modifier: Modifie
 
 // ───────────────────────────── Full-screen viewer ─────────────────────────────
 
-/** [path] (already resolved) full screen: a zoomable picture, or the Markdown file rendered (source on tap). */
+/** [path] (already resolved) full screen: a zoomable picture, the Markdown file rendered (source on tap), or text. */
 @Composable
 internal fun FileViewerDialog(path: String, files: RemoteFiles, onDismiss: () -> Unit) {
-    val kind = FilePreview.kind(path) ?: return
+    val kind = FilePreview.viewKind(path)
     var reload by remember(path) { mutableIntStateOf(0) }
     var source by remember(path) { mutableStateOf(false) }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.navigationBars))) {
+                val loaded = rememberRemoteFile(files, path, kind, maxPx = 4096, fresh = true, reload = reload)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onDismiss) { Icon(Icons.Rounded.Close, contentDescription = "Close") }
                     Column(Modifier.weight(1f).padding(horizontal = 4.dp)) {
@@ -292,9 +311,11 @@ internal fun FileViewerDialog(path: String, files: RemoteFiles, onDismiss: () ->
                             Icon(if (source) Icons.AutoMirrored.Rounded.Article else Icons.Rounded.Code, contentDescription = if (source) "Show rendered" else "Show source")
                         }
                     }
+                    (loaded as? Loaded.PlainText)?.text?.takeIf { it.isNotEmpty() && it.length <= MAX_COPY_CHARS }?.let { text ->
+                        CopyButton(text = { text }, showLabel = false)
+                    }
                     IconButton(onClick = { reload++ }) { Icon(Icons.Rounded.Refresh, contentDescription = "Reload") }
                 }
-                val loaded = rememberRemoteFile(files, path, kind, maxPx = 4096, fresh = true, reload = reload)
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     when (loaded) {
                         Loaded.Loading -> CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp, color = TetherTheme.colors.clay)
@@ -313,6 +334,7 @@ internal fun FileViewerDialog(path: String, files: RemoteFiles, onDismiss: () ->
                             )
                         }
                         is Loaded.Picture -> ZoomableImage(loaded.bitmap, FilePreview.name(path))
+                        is Loaded.PlainText -> TextFile(loaded.rows)
                         is Loaded.Markdown -> {
                             // Links inside the file are relative to the file's own folder.
                             FileLinkHost(files, base = FilePreview.parent(path)) {
@@ -324,6 +346,46 @@ internal fun FileViewerDialog(path: String, files: RemoteFiles, onDismiss: () ->
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/** The clipboard goes through a Binder call, which fails past about 1 MB (two bytes a character). */
+private const val MAX_COPY_CHARS = 200_000
+
+/** A text file, one lazy row per line, so a long log opens as fast as a short one. Long lines wrap. */
+@Composable
+private fun TextFile(rows: List<TextRow>) {
+    val c = TetherTheme.colors
+    if (rows.isEmpty()) {
+        Text("This file is empty", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        return
+    }
+    val style = codeStyle(small = true)
+    val digits = rows.last { it.number != null }.number.toString().length
+    val measurer = rememberTextMeasurer()
+    val gutter = with(LocalDensity.current) { measurer.measure("0".repeat(digits), style).size.width.toDp() } + 1.dp
+    SelectionContainer(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize().background(c.codeBg), contentPadding = PaddingValues(top = 12.dp, bottom = 48.dp)) {
+            items(rows) { row ->
+                Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 14.dp)) {
+                    DisableSelection {
+                        Text(
+                            row.number?.toString().orEmpty(),
+                            style = style.copy(color = c.faint.copy(alpha = 0.7f), textAlign = TextAlign.End),
+                            softWrap = false,
+                            modifier = Modifier.width(gutter),
+                        )
+                    }
+                    Text(
+                        remember(row, c) {
+                            AnnotatedString(row.text, row.spans.map { AnnotatedString.Range(synSpanStyle(it.kind, c), it.start, it.end) })
+                        },
+                        style = style,
+                        modifier = Modifier.weight(1f).padding(start = 12.dp),
+                    )
                 }
             }
         }

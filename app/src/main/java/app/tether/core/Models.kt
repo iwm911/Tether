@@ -165,10 +165,25 @@ data class ProjectSummary(
 )
 
 @Serializable
-data class DirEntry(val name: String, val path: String, val isDir: Boolean, val isGitRepo: Boolean = false, val modifiedAt: Long = 0)
+data class DirEntry(
+    val name: String,
+    val path: String,
+    val isDir: Boolean,
+    val isGitRepo: Boolean = false,
+    val modifiedAt: Long = 0,
+    val size: Long = 0,
+    /** A pipe, socket or device: listed, never opened. */
+    val isSpecial: Boolean = false,
+)
 
 @Serializable
-data class DirListing(val path: String, val parent: String?, val entries: List<DirEntry>)
+data class DirListing(
+    val path: String,
+    val parent: String?,
+    val entries: List<DirEntry>,
+    /** How many entries the folder has; more than [entries] when the listing was cut. */
+    val total: Int = 0,
+)
 
 // ───────────────────────────── Conversations ─────────────────────────────
 

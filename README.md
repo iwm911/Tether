@@ -185,6 +185,8 @@ Found a security issue? Please report it
   project.
 - **A conversation, not a terminal.** Replies stream word by word; Markdown; tool calls as quiet
   one-line rows that expand to diffs, command output and file previews.
+- **The session's files.** *Browse files* in a conversation's menu opens its folder on the machine;
+  tap a file to read it (code and text, Markdown, images).
 - **Everything a terminal can do.** Any slash command, Shift+Tab to change the permission mode,
   `/model` to switch models, Esc to stop the current turn, images (copied to the machine and pasted as
   a path), voice dictation, queued messages.

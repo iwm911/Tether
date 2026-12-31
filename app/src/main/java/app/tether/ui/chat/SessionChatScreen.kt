@@ -75,6 +75,7 @@ import app.tether.core.SubagentStatus
 import app.tether.service.Notifications
 import app.tether.remote.SshRemoteFiles
 import app.tether.ui.chat.render.FileLinkHost
+import app.tether.ui.chat.render.FileViewerDialog
 import app.tether.ui.chat.render.LocalChatCwd
 import app.tether.ui.chat.render.LocalEditMessage
 import app.tether.ui.chat.render.LocalSubagentLinks
@@ -84,6 +85,7 @@ import app.tether.ui.components.LocalPlanName
 import app.tether.ui.components.MachineBadge
 import app.tether.ui.components.TetherTopBar
 import app.tether.ui.components.label
+import app.tether.ui.newagent.DirectoryBrowserSheet
 import app.tether.ui.theme.Motion
 import app.tether.ui.theme.Space
 import app.tether.ui.theme.TetherTheme
@@ -197,6 +199,8 @@ fun SessionChatScreen(
         derivedStateOf { listState.firstVisibleItemIndex >= 2 || listState.firstVisibleItemScrollOffset > readingBackPx }
     }
     var rawView by rememberSaveable { mutableStateOf(false) }
+    var browsing by rememberSaveable { mutableStateOf(false) }
+    var browsedFile by rememberSaveable { mutableStateOf<String?>(null) }
     var confirmStop by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
     var bottomPx by remember { mutableIntStateOf(0) }
@@ -283,6 +287,7 @@ fun SessionChatScreen(
                             // opencode's service never stops a session: Esc (interrupt) is all there is.
                             canStop = !state.readOnly && !state.heldByTerminal && !state.retired && !state.opencode,
                             canRemove = !state.readOnly && !state.heldByTerminal && state.session != null,
+                            onBrowseFiles = { browsing = true },
                             onCopySession = {
                                 clipboard.setText(AnnotatedString(ref.sessionId))
                                 if (Build.VERSION.SDK_INT < 33) scope.launch { snackbar.showSnackbar("Session id copied") }
@@ -451,6 +456,18 @@ fun SessionChatScreen(
     }
     }
 
+    if (browsing) {
+        DirectoryBrowserSheet(
+            connectionId = ref.connectionId,
+            machineName = state.machineName ?: "the machine",
+            startPath = conv.cwd ?: state.session?.cwd,
+            title = "Files",
+            onDismiss = { browsing = false },
+            onOpenFile = { browsedFile = it },
+        )
+        // Over the sheet: closing the file goes back to its folder.
+        browsedFile?.let { FileViewerDialog(it, remoteFiles, onDismiss = { browsedFile = null }) }
+    }
     if (confirmStop) {
         ConfirmSessionDialog(
             title = "Stop this session?",
