@@ -41,7 +41,7 @@ Machine
     probe                        host / claude / python facts (+ daemon: {running, proto, version, auth})
     projects                     [ProjectSummary]
     transcript <sessionId>       raw transcript lines (filtered for size)
-    ls [path]                    DirListing
+    ls [path] [--all]            DirListing; --all lists hidden entries too
     commands [--cwd P]           {commands: [{name, description, argumentHint}]} from claude's initialize reply
     models                       {models: [{value, displayName, description, resolvedModel?}], source}: Claude Code's
                                  /model list for this account (asked once per Claude version and account, cached)
@@ -2198,24 +2198,26 @@ def cmd_ls(opts, path=None):
         raise HelperError("Cannot open %s: %s" % (p, e.strerror or e))
     entries = []
     for n in names:
-        if n.startswith(".") and n not in VISIBLE_DOTS:
+        if n.startswith(".") and n not in VISIBLE_DOTS and not opts.get("all"):
             continue
         full = os.path.join(p, n)
         try:
             st = os.stat(full)
         except OSError:
             continue
-        is_dir = os.path.isdir(full)
+        is_dir = stat.S_ISDIR(st.st_mode)
         entries.append({
             "name": n, "path": full, "isDir": is_dir,
+            # A pipe, socket or device: reading one could block or never end.
+            "isSpecial": not is_dir and not stat.S_ISREG(st.st_mode),
+            "size": 0 if is_dir else st.st_size,
             "isGitRepo": is_dir and os.path.exists(os.path.join(full, ".git")),
             "modifiedAt": int(st.st_mtime * 1000),
         })
     entries.sort(key=lambda e: (not e["isDir"], e["name"].lower()))
-    if len(entries) > 1000:
-        entries = entries[:1000]
+    total = len(entries)
     parent = os.path.dirname(p) if p != "/" else None
-    emit({"path": p, "parent": parent, "entries": entries})
+    emit({"path": p, "parent": parent, "entries": entries[:1000], "total": total})
 
 
 # ───────────────────────────────────────── Claude Code daemon client ─────────────────────────────────────────
@@ -9609,6 +9611,10 @@ def parse_args(argv):
         if a in ("--claude", "--cwd", "--limit", "--before", "--agent", "--from", "--backend") and i + 1 < len(argv):
             opts[a[2:]] = argv[i + 1]
             i += 2
+            continue
+        if a == "--all" and pos[:1] == ["ls"]:
+            opts["all"] = True
+            i += 1
             continue
         pos.append(a)
         i += 1

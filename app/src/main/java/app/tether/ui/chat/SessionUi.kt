@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Terminal
@@ -642,6 +643,7 @@ internal fun SessionOverflowMenu(
     rawView: Boolean,
     canStop: Boolean,
     canRemove: Boolean,
+    onBrowseFiles: () -> Unit,
     onCopySession: () -> Unit,
     onOpenMachine: () -> Unit,
     onToggleRaw: () -> Unit,
@@ -658,6 +660,11 @@ internal fun SessionOverflowMenu(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             border = BorderStroke(1.dp, TetherTheme.colors.hairline),
         ) {
+            DropdownMenuItem(
+                text = { Text("Browse files") },
+                leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+                onClick = { open = false; onBrowseFiles() },
+            )
             DropdownMenuItem(
                 text = { Text("Copy session id") },
                 leadingIcon = { Icon(Icons.Rounded.ContentCopy, contentDescription = null) },

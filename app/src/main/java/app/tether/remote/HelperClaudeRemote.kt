@@ -217,8 +217,8 @@ class HelperClaudeRemote internal constructor(
         return decode(out, "project list") { json.decodeFromString(ListSerializer(ProjectSummary.serializer()), it) }
     }
 
-    override suspend fun listDir(connectionId: String, path: String?): DirListing {
-        val args = if (path.isNullOrBlank()) listOf("ls") else listOf("ls", path)
+    override suspend fun listDir(connectionId: String, path: String?, all: Boolean): DirListing {
+        val args = listOfNotNull("ls", path?.takeIf { it.isNotBlank() }, "--all".takeIf { all })
         val out = helper(connectionId, args, timeoutMs = 30_000)
         return decode(out, "folder listing") { json.decodeFromString(DirListing.serializer(), it) }
     }

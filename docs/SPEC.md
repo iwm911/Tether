@@ -252,6 +252,9 @@ machine/dir/model/mode (`NewAgentPrefs`). There is no kind picker: every session
   continue here"; the transcript stays live.
 - Blocking prompts: permission / question panels, and a dialog panel for `pending.kind:"dialog"`
   (native MCP-servers checklist and trust panel, otherwise the screen text + a key pad).
+- Overflow menu > "Browse files": the folder sheet (`remote.listDir`, hidden entries included) at the
+  session's cwd; a file opens in the full-screen viewer over SFTP (text up to 2 MB, Markdown, images).
+  Download (any size, to a place picked on the phone) and "Upload here" go through `FileTransfers`.
 - Subagent rows open a read-only subagent view; peer messages, background tasks and todos have their
   own rows / strips.
 - Link states: small banner "Reconnecting…" when link not Connected; errors with Retry.

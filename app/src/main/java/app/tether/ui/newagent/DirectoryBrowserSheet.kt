@@ -1,5 +1,10 @@
 package app.tether.ui.newagent
 
+import android.content.ActivityNotFoundException
+import android.text.format.Formatter
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -42,6 +47,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material.icons.rounded.Upload
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -51,19 +59,26 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.tether.LocalAppContainer
 import app.tether.core.DirEntry
 import app.tether.core.DirListing
+import app.tether.core.RemoteFiles
+import app.tether.remote.UploadFile
+import app.tether.remote.UploadNames
 import app.tether.ui.components.Hairline
 import app.tether.ui.components.PrimaryButton
 import app.tether.ui.components.SecondaryButton
+import app.tether.ui.components.TransferBar
 import app.tether.ui.components.prettyPath
 import app.tether.ui.components.projectName
 import app.tether.ui.components.rememberHaptics
@@ -76,7 +91,9 @@ import app.tether.ui.home.attempt
 import app.tether.ui.home.humanMessage
 import app.tether.ui.theme.Space
 import app.tether.ui.theme.TetherTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class Crumb(val label: String, val path: String)
 
@@ -102,7 +119,11 @@ private fun crumbsFor(path: String, home: String?): List<Crumb> {
 
 /**
  * Remote folder picker over `ClaudeRemote.listDir`: breadcrumb, folders first, git repos badged,
- * up / home, quick filter for long directories, and a sticky "Use this folder".
+ * up / home, quick filter for long directories, and a sticky "Use this folder" ([onPick]).
+ *
+ * With [onOpenFile] it browses files instead: hidden entries are listed too, files are tappable and show
+ * their size. The sheet stays open under whatever shows the file. With [files] the phone's files can be
+ * uploaded to the folder shown.
  */
 @Composable
 fun DirectoryBrowserSheet(
@@ -110,25 +131,30 @@ fun DirectoryBrowserSheet(
     machineName: String,
     startPath: String?,
     onDismiss: () -> Unit,
-    onPick: (String) -> Unit,
+    title: String = "Choose a folder",
+    onOpenFile: ((String) -> Unit)? = null,
+    files: RemoteFiles? = null,
+    onPick: ((String) -> Unit)? = null,
 ) {
     val remote = LocalAppContainer.current.remote
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val scope = rememberCoroutineScope()
     val haptics = rememberHaptics()
 
-    var path by remember { mutableStateOf(startPath) }
+    var path by rememberSaveable { mutableStateOf(startPath) }
     var reload by remember { mutableIntStateOf(0) }
     var listing by remember { mutableStateOf<Loadable<DirListing>>(Loadable.Loading) }
     var lastGood by remember { mutableStateOf<DirListing?>(null) }
     var home by remember { mutableStateOf<String?>(null) }
     var filter by remember { mutableStateOf("") }
 
-    LaunchedEffect(connectionId, path, reload) {
+    val uploads by LocalAppContainer.current.transfers.uploads.collectAsStateWithLifecycle()
+
+    LaunchedEffect(connectionId, path, reload, uploads) {
         listing = Loadable.Loading
         filter = ""
         val requested = path
-        listing = attempt { remote.listDir(connectionId, requested) }.fold(
+        listing = attempt { remote.listDir(connectionId, requested, all = onOpenFile != null) }.fold(
             onSuccess = { l ->
                 if (requested == null) home = l.path
                 lastGood = l
@@ -152,7 +178,7 @@ fun DirectoryBrowserSheet(
             // Title row
             Row(Modifier.fillMaxWidth().padding(start = Space.gutter, end = Space.sm), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
-                    Text("Choose a folder", style = MaterialTheme.typography.headlineSmall)
+                    Text(title, style = MaterialTheme.typography.headlineSmall)
                     Text("on $machineName", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 IconButton(onClick = { haptics.tick(); path = null }) {
@@ -221,11 +247,13 @@ fun DirectoryBrowserSheet(
                             listing = l.value,
                             filter = filter,
                             onOpen = { e -> haptics.tick(); path = e.path },
+                            onOpenFile = onOpenFile?.let { open -> { e -> haptics.tick(); open(e.path) } },
                         )
                     }
                 }
             }
 
+            if (files != null) TransferBar()
             Hairline()
             val parent = ready?.parent
             Row(
@@ -239,7 +267,8 @@ fun DirectoryBrowserSheet(
                     enabled = parent != null,
                     icon = Icons.Rounded.ArrowUpward,
                 )
-                PrimaryButton(
+                if (files != null) UploadButton(files, ready?.path, Modifier.weight(1f))
+                if (onPick != null) PrimaryButton(
                     if (ready != null) "Use ${projectName(ready.path).let { if (it.length > 18) "this folder" else "“$it”" }}" else "Use this folder",
                     onClick = {
                         val chosen = ready?.path ?: return@PrimaryButton
@@ -255,8 +284,92 @@ fun DirectoryBrowserSheet(
     }
 }
 
+/** Picks files on the phone and copies them to [dir], asking first about names already there. */
 @Composable
-private fun DirEntries(listing: DirListing, filter: String, onOpen: (DirEntry) -> Unit) {
+private fun UploadButton(files: RemoteFiles, dir: String?, modifier: Modifier) {
+    val transfers = LocalAppContainer.current.transfers
+    val current by transfers.current.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // The folder the picker was opened for; kept while the picker covers the app.
+    var target by rememberSaveable { mutableStateOf<String?>(null) }
+    var checking by remember { mutableStateOf(false) }
+    var clash by remember { mutableStateOf<Clash?>(null) }
+
+    suspend fun taken(to: String, names: Collection<String>): Set<String> {
+        val present = files.existing(names.map { UploadNames.join(to, it) })
+        return names.filterTo(HashSet()) { UploadNames.join(to, it) in present }
+    }
+
+    fun check(block: suspend () -> Unit) {
+        scope.launch {
+            checking = true
+            attempt { block() }.onFailure { Toast.makeText(context, it.humanMessage(), Toast.LENGTH_LONG).show() }
+            checking = false
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        val to = target
+        if (uris.isEmpty() || to == null) return@rememberLauncherForActivityResult
+        check {
+            val names = withContext(Dispatchers.IO) { uris.map(transfers::nameOf) }
+            // Two picked files of one name must not replace each other.
+            val picked = uris.zip(UploadNames.free(names) { emptySet() }, ::UploadFile)
+            val there = taken(to, picked.map { it.name })
+            if (there.isEmpty()) transfers.upload(files, to, picked, replace = false)
+            else clash = Clash(to, picked, there.sorted())
+        }
+    }
+    PrimaryButton(
+        "Upload here",
+        onClick = {
+            target = dir
+            try {
+                picker.launch(arrayOf("*/*"))
+            } catch (e: ActivityNotFoundException) {
+                Toast.makeText(context, "This phone has no file picker", Toast.LENGTH_LONG).show()
+            }
+        },
+        enabled = dir != null && !checking && current?.running != true,
+        icon = Icons.Rounded.Upload,
+        modifier = modifier,
+    )
+    clash?.let { c ->
+        val one = c.names.size == 1
+        AlertDialog(
+            onDismissRequest = { clash = null },
+            title = { Text(if (one) "Replace ${c.names[0]}?" else "Replace ${c.names.size} files?") },
+            text = {
+                Text(
+                    if (one) "${prettyPath(c.dir)} already has a file with this name. Replacing it can't be undone."
+                    else "${prettyPath(c.dir)} already has ${c.names.take(5).joinToString(", ")}${if (c.names.size > 5) "…" else ""}. Replacing them can't be undone.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { clash = null; transfers.upload(files, c.dir, c.picked, replace = true) }) {
+                    Text("Replace", color = TetherTheme.colors.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { clash = null }) { Text("Cancel") }
+                TextButton(onClick = {
+                    clash = null
+                    check {
+                        val names = UploadNames.free(c.picked.map { it.name }) { taken(c.dir, it) }
+                        transfers.upload(files, c.dir, c.picked.zip(names) { f, n -> f.copy(name = n) }, replace = false)
+                    }
+                }) { Text("Keep both") }
+            },
+        )
+    }
+}
+
+/** Picked files of which [names] are already in [dir]. */
+private class Clash(val dir: String, val picked: List<UploadFile>, val names: List<String>)
+
+@Composable
+private fun DirEntries(listing: DirListing, filter: String, onOpen: (DirEntry) -> Unit, onOpenFile: ((DirEntry) -> Unit)?) {
     val entries = remember(listing, filter) {
         val q = filter.trim()
         listing.entries
@@ -264,6 +377,7 @@ private fun DirEntries(listing: DirListing, filter: String, onOpen: (DirEntry) -
             .sortedWith(compareBy<DirEntry> { !it.isDir }.thenBy { it.name.lowercase() })
     }
     val listState = rememberLazyListState()
+    val context = LocalContext.current
     if (entries.isEmpty()) {
         Column(Modifier.fillMaxSize().padding(Space.xxl), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
             IconTile(Icons.Rounded.FolderOpen, TetherTheme.colors.faint, size = 48.dp)
@@ -305,17 +419,41 @@ private fun DirEntries(listing: DirListing, filter: String, onOpen: (DirEntry) -
                     Icon(Icons.Rounded.ChevronRight, null, tint = TetherTheme.colors.faint, modifier = Modifier.size(20.dp))
                 }
             } else {
+                val open = onOpenFile?.takeIf { !e.isSpecial }
                 Row(
-                    Modifier.animateItem().fillMaxWidth().padding(horizontal = Space.gutter, vertical = 7.dp),
+                    Modifier
+                        .animateItem()
+                        .fillMaxWidth()
+                        .then(if (open != null) Modifier.heightIn(min = 52.dp).clickable(onClickLabel = "Open ${e.name}") { open(e) } else Modifier)
+                        .padding(horizontal = Space.gutter, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(Modifier.size(34.dp), contentAlignment = Alignment.Center) {
                         Icon(Icons.AutoMirrored.Rounded.InsertDriveFile, null, tint = TetherTheme.colors.faint, modifier = Modifier.size(18.dp))
                     }
                     Spacer(Modifier.width(14.dp))
-                    Text(e.name, style = TetherTheme.type.mono, color = TetherTheme.colors.faint, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        e.name,
+                        style = TetherTheme.type.mono,
+                        color = if (open != null) MaterialTheme.colorScheme.onSurface else TetherTheme.colors.faint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (open != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(Formatter.formatShortFileSize(context, e.size), style = MaterialTheme.typography.labelSmall, color = TetherTheme.colors.faint)
+                    }
                 }
             }
+        }
+        if (listing.total > listing.entries.size) item(key = "cut") {
+            Text(
+                "Showing the first ${listing.entries.size} of ${listing.total}",
+                style = MaterialTheme.typography.bodySmall,
+                color = TetherTheme.colors.faint,
+                modifier = Modifier.padding(horizontal = Space.gutter, vertical = Space.md),
+            )
         }
     }
 }
