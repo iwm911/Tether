@@ -114,6 +114,14 @@ interface SshManager {
     suspend fun download(connectionId: String, remotePath: String, dest: java.io.File, onProgress: (Long, Long) -> Unit = { _, _ -> })
 
     /**
+     * Streams [source] to [remotePath] via SFTP, reporting (bytesSoFar, total). The file appears there only
+     * once it is complete. A file already there is refused, or with [replace] swapped out keeping its
+     * permissions (through a symlink, its target is). `~/` paths are home-relative.
+     */
+    suspend fun uploadFile(connectionId: String, source: java.io.File, remotePath: String, replace: Boolean = false, onProgress: (Long, Long) -> Unit = { _, _ -> }): Unit =
+        throw UnsupportedOperationException("uploadFile")
+
+    /**
      * Which of [remotePaths] name an existing file, looked up in one SFTP session. `~/` paths are
      * home-relative. Throws when the machine can't be reached.
      */

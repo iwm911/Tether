@@ -464,6 +464,7 @@ fun SessionChatScreen(
             title = "Files",
             onDismiss = { browsing = false },
             onOpenFile = { browsedFile = it },
+            files = remoteFiles,
         )
         // Over the sheet: closing the file goes back to its folder.
         browsedFile?.let { FileViewerDialog(it, remoteFiles, onDismiss = { browsedFile = null }) }

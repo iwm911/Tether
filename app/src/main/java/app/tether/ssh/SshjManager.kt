@@ -49,6 +49,8 @@ import net.schmizz.sshj.SSHClient
 import net.schmizz.sshj.connection.channel.OpenFailException
 import net.schmizz.sshj.connection.channel.direct.Session
 import net.schmizz.sshj.sftp.FileMode
+import net.schmizz.sshj.sftp.OpenMode
+import net.schmizz.sshj.sftp.RenameFlags
 import net.schmizz.sshj.sftp.Response
 import net.schmizz.sshj.sftp.SFTPException
 import net.schmizz.sshj.transport.DisconnectListener
@@ -66,6 +68,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.util.EnumSet
 import java.security.PublicKey
 import java.security.Security
 import java.util.UUID
@@ -203,6 +206,23 @@ class SshjManager(
                 } catch (e2: IOException) {
                     throw failureAfterDrop(connectionId, client, e2)
                 }
+            }
+        }
+    }
+
+    override suspend fun uploadFile(connectionId: String, source: java.io.File, remotePath: String, replace: Boolean, onProgress: (Long, Long) -> Unit) {
+        withContext(Dispatchers.IO) {
+            val client = pooledClient(connectionId)
+            try {
+                io { sftpPutFile(client, source, remotePath, replace, onProgress) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SshFailure) {
+                throw e
+            } catch (e: IOException) {
+                // Not sent again on a fresh link: it may be large, and the user sees the failure and can retry.
+                if (alive(client)) throw SshFailure("Couldn't write $remotePath: ${e.message ?: "SFTP error"}", e)
+                throw failureAfterDrop(connectionId, client, e)
             }
         }
     }
@@ -729,6 +749,55 @@ class SshjManager(
             sftp.chmod(tmp, mode)
             if (sftp.statExistence(path) != null) sftp.rm(path)
             sftp.rename(tmp, path)
+        }
+    }
+
+    private fun sftpPutFile(client: SSHClient, source: java.io.File, remotePath: String, replace: Boolean, onProgress: (Long, Long) -> Unit) {
+        client.newSFTPClient().use { sftp ->
+            val home = sftp.canonicalize(".").trimEnd('/')
+            val path = if (remotePath.startsWith("~/")) "$home/${remotePath.removePrefix("~/")}" else remotePath
+            val name = path.substringAfterLast('/')
+            val old = sftp.statExistence(path)
+            if (old != null && old.type == FileMode.Type.DIRECTORY) throw SshFailure("There is a folder called $name here")
+            if (old != null && !replace) throw SshFailure("$name is already there")
+            val target = if (old != null) sftp.canonicalize(path) else path
+            val mode = old?.mode?.permissionsMask ?: "644".toInt(8)
+            // A short name of its own: the file's name may already be as long as the machine allows.
+            val tmp = "${target.substringBeforeLast('/')}/.tether-${java.util.UUID.randomUUID().toString().take(8)}.part"
+            try {
+                sftp.open(tmp, EnumSet.of(OpenMode.WRITE, OpenMode.CREAT, OpenMode.EXCL)).use { rf ->
+                    val total = source.length()
+                    source.inputStream().use { input ->
+                        rf.RemoteFileOutputStream(0, 16).use { out ->
+                            val buf = ByteArray(32 * 1024)
+                            var done = 0L
+                            var lastReport = 0L
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                done += n
+                                if (done - lastReport >= 128 * 1024 || done == total) {
+                                    lastReport = done
+                                    onProgress(done, total)
+                                }
+                            }
+                        }
+                    }
+                }
+                sftp.chmod(tmp, mode)
+                when {
+                    // Without the flag a file that appeared meanwhile makes the rename fail, not vanish.
+                    old == null -> sftp.rename(tmp, target)
+                    sftp.sftpEngine.supportsServerExtension("posix-rename", "openssh.com") ->
+                        sftp.rename(tmp, target, EnumSet.of(RenameFlags.OVERWRITE))
+                    else -> { sftp.rm(target); sftp.rename(tmp, target) }
+                }
+            } catch (e: Throwable) {
+                Thread.interrupted() // a cancel's interrupt would stop the clean-up too
+                runCatching { sftp.rm(tmp) }
+                throw e
+            }
         }
     }
 

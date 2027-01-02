@@ -35,6 +35,12 @@ class SshRemoteFiles(private val ssh: SshManager, private val connectionId: Stri
 
     override suspend fun existing(paths: Collection<String>): Set<String> = ssh.existing(connectionId, paths)
 
+    override suspend fun download(path: String, dest: File, onProgress: (Long, Long) -> Unit) =
+        ssh.download(connectionId, path, dest, onProgress)
+
+    override suspend fun upload(source: File, path: String, replace: Boolean, onProgress: (Long, Long) -> Unit) =
+        ssh.uploadFile(connectionId, source, path, replace, onProgress)
+
     companion object {
         internal fun cacheName(connectionId: String, path: String): String {
             val digest = MessageDigest.getInstance("SHA-256").digest("$connectionId\n$path".toByteArray())

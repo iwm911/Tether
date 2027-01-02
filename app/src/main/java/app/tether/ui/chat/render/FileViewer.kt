@@ -1,6 +1,10 @@
 package app.tether.ui.chat.render
 
+import android.content.ActivityNotFoundException
 import android.graphics.BitmapFactory
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -35,6 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BrokenImage
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.automirrored.rounded.Article
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,6 +60,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,6 +71,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
@@ -77,8 +84,12 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
+import app.tether.LocalAppContainer
 import app.tether.core.RemoteFiles
+import app.tether.ui.components.SecondaryButton
+import app.tether.ui.components.TransferBar
 import app.tether.ui.theme.Mono
 import app.tether.ui.theme.TetherTheme
 import kotlinx.coroutines.CancellationException
@@ -158,7 +169,7 @@ fun FileLinkHost(files: RemoteFiles?, base: String?, content: @Composable () -> 
         return
     }
     val outer = LocalUriHandler.current
-    var viewing by remember { mutableStateOf<String?>(null) }
+    var viewing by rememberSaveable { mutableStateOf<String?>(null) }
     val chat = remember(files, base) {
         ChatFiles(files, base) { raw -> FilePreview.resolve(raw, base)?.let { viewing = it } }
     }
@@ -290,6 +301,21 @@ internal fun FileViewerDialog(path: String, files: RemoteFiles, onDismiss: () ->
     val kind = FilePreview.viewKind(path)
     var reload by remember(path) { mutableIntStateOf(0) }
     var source by remember(path) { mutableStateOf(false) }
+    val transfers = LocalAppContainer.current.transfers
+    val transfer by transfers.current.collectAsStateWithLifecycle()
+    val busy = transfer?.running == true
+    val context = LocalContext.current
+    // No MIME type: with one, the picker may add an ending of its own to the name.
+    val saver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null) transfers.download(files, path, uri)
+    }
+    val save: () -> Unit = {
+        try {
+            saver.launch(FilePreview.name(path))
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(context, "This phone has no file picker", Toast.LENGTH_LONG).show()
+        }
+    }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.navigationBars))) {
@@ -314,8 +340,10 @@ internal fun FileViewerDialog(path: String, files: RemoteFiles, onDismiss: () ->
                     (loaded as? Loaded.PlainText)?.text?.takeIf { it.isNotEmpty() && it.length <= MAX_COPY_CHARS }?.let { text ->
                         CopyButton(text = { text }, showLabel = false)
                     }
+                    IconButton(onClick = save, enabled = !busy) { Icon(Icons.Rounded.Download, contentDescription = "Download") }
                     IconButton(onClick = { reload++ }) { Icon(Icons.Rounded.Refresh, contentDescription = "Reload") }
                 }
+                TransferBar()
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     when (loaded) {
                         Loaded.Loading -> CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp, color = TetherTheme.colors.clay)
@@ -332,6 +360,7 @@ internal fun FileViewerDialog(path: String, files: RemoteFiles, onDismiss: () ->
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(top = 4.dp),
                             )
+                            SecondaryButton("Download", onClick = save, enabled = !busy, icon = Icons.Rounded.Download, modifier = Modifier.padding(top = 16.dp))
                         }
                         is Loaded.Picture -> ZoomableImage(loaded.bitmap, FilePreview.name(path))
                         is Loaded.PlainText -> TextFile(loaded.rows)

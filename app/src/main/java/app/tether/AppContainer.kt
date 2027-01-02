@@ -20,6 +20,7 @@ import app.tether.data.KeystoreSecretStore
 import app.tether.data.PrefsPendingRemovalStore
 import app.tether.data.SecureKeyRepository
 import app.tether.remote.DefaultSessionHub
+import app.tether.remote.FileTransfers
 import app.tether.remote.HelperClaudeRemote
 import app.tether.ssh.DefaultHostKeyPromptBus
 import app.tether.ssh.SshjManager
@@ -44,6 +45,8 @@ class AppContainer(val app: Application) {
     val analytics = Analytics(settings, scope)
     /** Every Claude Code session on every machine (the Claude Code daemon, one-session model). */
     val sessions: SessionHub = TrackedSessionHub(DefaultSessionHub(helperRemote, ssh, connections, scope, removals = PrefsPendingRemovalStore(app)), analytics)
+    /** Files being copied between the phone and a machine; outlives the screen that started it. */
+    val transfers = FileTransfers(app, scope)
     val updates = UpdateManager(app, settings, scope)
 }
 
